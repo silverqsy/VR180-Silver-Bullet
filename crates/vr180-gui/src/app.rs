@@ -65,6 +65,8 @@ mod export_size_tests;
 #[cfg(test)]
 mod file_info_tests;
 #[cfg(test)]
+mod import_tests;
+#[cfg(test)]
 mod join_and_project_tests;
 #[cfg(test)]
 mod reframe_bitrate_tests;
@@ -358,6 +360,9 @@ pub struct App {
     /// An import awaiting the user's merge/individual decision (drives the
     /// modal). `None` when no decision is pending.
     pending_import: Option<PendingImport>,
+    /// Imports whose files are being read on a thread, in the order they
+    /// were opened ([`Self::poll_import`]).
+    import_reading: std::collections::VecDeque<ImportReading>,
 
     // ─── The list as a project, and one file from several clips ────
     /// The clips of an export run are written as ONE file, in the list's
@@ -640,6 +645,7 @@ impl App {
             lang: Self::load_lang(),
             merge_groups: std::collections::HashMap::new(),
             pending_import: None,
+            import_reading: std::collections::VecDeque::new(),
             join_clips: false,
             join_run: None,
             joined_output: None,
@@ -851,6 +857,7 @@ impl eframe::App for App {
         if !dropped.is_empty() {
             self.open_paths(dropped);
         }
+        self.poll_import(ctx);
 
         // Keyboard shortcuts. Only fire when no text widget owns the
         // focus — egui's `wants_keyboard_input` handles that for us.
@@ -1603,7 +1610,12 @@ impl eframe::App for App {
                         ui.add_space(8.0);
                         ui.label(RichText::new(format!("{} {}…", tr("Loading"), name))
                             .size(14.0).color(Color32::GRAY));
-                        if secs >= 3 {
+                        // A raw take opened for the first time: its frames are being listed.
+                        if let Some(text) = listing_label(&pending.path, &[], &vr180_pipeline::x6_raw::listings()) {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(text).size(12.0).color(Color32::GRAY));
+                            ui.label(RichText::new(tr(TAKE_INDEX_NOTE)).size(12.0).color(Color32::DARK_GRAY));
+                        } else if secs >= 3 {
                             ui.add_space(4.0);
                             ui.label(RichText::new(tr(
                                 "Reading from the source — network drives can take a moment."))

@@ -33,6 +33,12 @@ pub(super) const UPSIDE_DOWN_HOVER: &str = "The camera was mounted upside down. 
 
 /// What the export bar's "Join into one file" says about itself.
 pub(super) const JOIN_HOVER: &str = "Export the clips in the order of the list and write them as ONE file, one after the other, with hard cuts. Every clip keeps its own trim and settings. They have to come out at the same frame size and frame rate (pick one size for all of them in Format). The file's sound is the first clip's Audio choice: stereo, or Ambisonic / APAC when every clip has four-channel sound. Clips in the Lens Space view through the camera's lens are joined as an Apple Immersive Video file (.aivu, macOS 26 or later, for Apple Vision Pro): it holds a lens for every clip, so clips of different recording modes and cameras can share it. Drag a clip by its handle (☰) to change the order.";
+/// What a raw take's row says of its frame index while that is being made.
+pub(super) const TAKE_INDEX_HOVER: &str = "The first time a raw take is opened, the place of each of its frames in the file is read; it is kept on this computer from then on. On a network drive that is about a minute for a take of 60 GB.";
+
+/// And what the preview says while the take that is being loaded waits for it.
+pub(super) const TAKE_INDEX_NOTE: &str = "The first time this take is opened: its frame index is being made, and is kept from then on.";
+
 /// And the toolbar's Project menu.
 pub(super) const PROJECT_HOVER: &str = "The clip list, with every clip's trim and settings and the export choices, as a file to save and open. The list also comes back by itself the next time the app starts.";
 
@@ -595,6 +601,11 @@ pub(super) fn tr_zh(en: &'static str) -> &'static str {
         "The clip list has changes that are not saved in a project file." => "当前片段列表有尚未保存到项目文件的更改。",
         "looking…" => "查找中…",
         "missing" => "文件缺失",
+        "Reading what was opened…" => "正在读取所选文件…",
+        "indexing" => "建立帧索引",
+        "to be indexed" => "待建帧索引",
+        TAKE_INDEX_HOVER => "raw 素材第一次打开时要把每一帧在文件里的位置读一遍，之后就记在本机。网络硬盘上，一条 60 GB 的素材大约要一分钟。",
+        TAKE_INDEX_NOTE => "这条素材第一次打开，正在建立帧索引，以后不用再建。",
         "The file was not found where the project says it is. Click to look again." => "在项目记录的位置没有找到这个文件。点击可重新查找。",
         _ => en,
     }

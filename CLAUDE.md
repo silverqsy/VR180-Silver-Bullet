@@ -5683,6 +5683,55 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       `export_run.rs`). The 22 gates inside moved functions went with
       their lines.
 
+56. **Opening clips does not hold the window, and a raw take's frames are
+    listed on threads (2026-11-28, Mac; UNRELEASED).** Reported: raw takes
+    load slowly, and opening many leaves the app not responding for a long
+    time.
+    - **What it was.** A take's frames are listed the first time it is
+      opened (`x6_raw::open`: one header a record across the capture; the
+      list is kept from then on). `ClipFacts::read`, which every clip that
+      joins the list went through on the window's thread, opened the take
+      to ask whether its sound has four channels (`four_channel_sound`
+      asked `x6_raw::audio_source`, which wants the first frame's time and
+      so the list). Measured on a network volume of spinning drives that
+      was being written to at the time: 27 s for a take of 11 GB (928
+      pairs), 50 s for 64 GB (5846 pairs), 84 s for 96 GB (7678 records of
+      6000²): 9 to 29 ms a header, each a seek. Small reads at random
+      places there: 40 ms each one at a time, 8 ms each with eight at
+      once, no better with thirty-two. Twenty new takes opened together
+      were a quarter of an hour without a window.
+    - **Now.** `x6_raw::audio_file` gives the sound file from the take's
+      small files and lists nothing; `four_channel_sound` asks that.
+      `App::open_paths` hands what was opened to a thread (`read_import`:
+      `resolve_raw_takes`, `group_imports`, `ClipFacts::read_all`, takes
+      eight at a time) and `poll_import` takes the answers in, in the order
+      things were opened: the merge prompt holds the next one, and a
+      project that replaces the list lets them go. `list_takes_ahead`
+      (`load.rs`) lists the raw takes that join the list, an import's and a
+      project's alike, on two threads. The take on its way to the screen is
+      listed by its own load and comes first (`x6_raw::list_first`: the
+      other listings stand still while its listing runs; one that has read
+      nothing for ten seconds holds nobody, and a listing leaves the table
+      however it ends).
+    - **Shown.** A line under the list while files are read; `indexing
+      42%` / `to be indexed` in a take's row; the same percentage under
+      "Loading" in the preview. All of it from `x6_raw::listings()`, which
+      touches no file: nothing in the window asks a drive on every frame.
+    - **Measured after.** What an import reads, on its thread: 0.35 s for
+      a folder of twenty entries (nine clips) read a little earlier, 2.9 s
+      for eleven takes not read that day. The listing, two at a time on the
+      same busy volume: seven takes, 50 386 headers (14 452 of them read
+      earlier that hour) in 333 s, about 100 headers a second in all, one
+      listing or two. Tests: gui 94 (`import_tests`: 3), pipeline 315 (the
+      sound file without a listing; a listing that stands still for the
+      first), the rest as they were; the same warnings.
+    - **Not changed.** The walk itself: a take's first listing takes as
+      long as before, off the window. What `add_batch_files` still does on
+      the window's thread, as before: a `.360`'s rolling-shutter mode and
+      readout, an `.osv`'s Osmo 360 II check. `spawn_decoder` asks
+      `audio_source` on the window's thread too; the take is open by then.
+    - **Windows: not compiled there.** Nothing in it is gated by platform.
+
 27. **2.5.5 release (2026-11-07, Mac) — PUBLISHED: tag `v2.5.5` @ `90f11b7`
    (`gh release edit v2.5.5 --draft=false --latest`; assets = DMG + mac app
    zip + darwin-only `latest.json`, live at `releases/latest/download/latest.json`

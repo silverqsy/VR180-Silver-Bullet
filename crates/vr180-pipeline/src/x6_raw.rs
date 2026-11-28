@@ -5,9 +5,10 @@
 //! pipeline asks any clip for:
 //!
 //! - [`open`] — the take's description and its list of pairs. Listing the
-//!   pairs reads one header per pair across the whole capture (seconds on a
-//!   network volume), so the result is kept for the session and, when a
-//!   cache folder is set ([`set_cache_dir`]), on disk.
+//!   pairs reads one header per pair across the whole capture (about a
+//!   minute for 60 GB on a network volume whose drives seek for each), so
+//!   the result is kept for the session and, when a cache folder is set
+//!   ([`set_cache_dir`]), on disk. [`listings`] says how far each has come.
 //! - [`probe`] / [`timeline`] — frame size, rate, duration and the time of
 //!   every frame, from the exposure stamps: a pair that was never saved
 //!   leaves its gap in the timeline.
@@ -18,7 +19,8 @@
 //! - [`X6RawIter`] — the frames. With a GPU device a pair is decoded,
 //!   uploaded as two mosaics and demosaiced there into camera-linear 16-bit
 //!   eyes; without one it is demosaiced on the CPU.
-//! - [`audio_source`] — the sound file and where the picture starts in it.
+//! - [`audio_source`] — the sound file and where the picture starts in it
+//!   (opens the take); [`audio_file`] — the file alone (does not).
 //!
 //! The two capture channels follow the camera's video streams: channel 0 is
 //! the lens the stock video writes as stream 0 (calibration entry 2, the
@@ -351,9 +353,31 @@ fn cache_dir_slot() -> &'static Mutex<Option<PathBuf>> {
     DIR.get_or_init(Default::default)
 }
 
-fn progress_slot() -> &'static Mutex<HashMap<PathBuf, f32>> {
-    static P: OnceLock<Mutex<HashMap<PathBuf, f32>>> = OnceLock::new();
+/// The listings that are running: how far each has come (0..1), and when
+/// it last read a header.
+fn progress_slot() -> &'static Mutex<HashMap<PathBuf, (f32, std::time::Instant)>> {
+    static P: OnceLock<Mutex<HashMap<PathBuf, (f32, std::time::Instant)>>> = OnceLock::new();
     P.get_or_init(Default::default)
+}
+
+/// A listing that is running, for as long as this lives: it is taken out
+/// of [`progress_slot`] however the listing ends.
+struct Listing(PathBuf);
+
+impl Listing {
+    fn at(&self, share: f32) {
+        if let Ok(mut running) = progress_slot().lock() {
+            running.insert(self.0.clone(), (share, std::time::Instant::now()));
+        }
+    }
+}
+
+impl Drop for Listing {
+    fn drop(&mut self) {
+        if let Ok(mut running) = progress_slot().lock() {
+            running.remove(&self.0);
+        }
+    }
 }
 
 /// Folder the pair lists of opened takes are kept in between sessions
@@ -366,7 +390,47 @@ pub fn set_cache_dir(dir: Option<PathBuf>) {
 /// when none is running for it.
 pub fn open_progress(path: &Path) -> Option<f32> {
     let dir = x6b::take_dir(path)?;
-    progress_slot().lock().unwrap().get(&dir).copied()
+    progress_slot().lock().unwrap().get(&dir).map(|(at, _)| *at)
+}
+
+/// The takes whose pairs are being listed right now, each by its folder,
+/// and how far its listing has come (0..1). Touches no file: what a window
+/// asks on every frame.
+pub fn listings() -> Vec<(PathBuf, f32)> {
+    progress_slot().lock().unwrap().iter().map(|(dir, (at, _))| (dir.clone(), *at)).collect()
+}
+
+fn first_slot() -> &'static Mutex<Option<PathBuf>> {
+    static FIRST: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+    FIRST.get_or_init(Default::default)
+}
+
+/// The take (its folder) whose pairs are listed first: while a listing of
+/// it runs, the listings of other takes stand still. Drives that seek for
+/// every header serve two listings at half the pace each, and this is the
+/// take somebody waits for. It stays the first until another is named;
+/// `None`: no take comes first. Touches no file.
+pub fn list_first(dir: Option<PathBuf>) {
+    *first_slot().lock().unwrap() = dir;
+}
+
+/// How long ago the first take's listing may have read its last header and
+/// still hold the others: one that reads nothing for this long (its drive
+/// has gone away) holds nobody.
+const FIRST_HOLDS_FOR: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Hold the listing of the take in `dir` for as long as the take that
+/// comes first ([`list_first`]) is another one and is being listed.
+fn stand_still_for_the_first(dir: &Path) {
+    loop {
+        let first = first_slot().lock().unwrap().clone();
+        let Some(first) = first.filter(|first| first != dir) else { return };
+        let reading = progress_slot().lock().unwrap().get(&first).is_some_and(|(_, last)| last.elapsed() < FIRST_HOLDS_FOR);
+        if !reading {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// `path` names a raw take: the folder, or one of its own files.
@@ -550,11 +614,13 @@ pub fn open(path: &Path) -> Result<Arc<TakeIndex>> {
         }
         let t0 = std::time::Instant::now();
         let dir = take.dir.clone();
+        let listing = Listing(dir.clone());
         let walked = x6b::scan_pairs(&take, |at, size| {
-            progress_slot().lock().unwrap().insert(dir.clone(), at as f32 / size.max(1) as f32);
+            listing.at(at as f32 / size.max(1) as f32);
+            stand_still_for_the_first(&dir);
             true
         });
-        progress_slot().lock().unwrap().remove(&dir);
+        drop(listing);
         match walked {
             Ok(Some(pairs)) => {
                 if let Some((black, white)) = take.stated_levels {
@@ -625,11 +691,7 @@ pub fn timeline(path: &Path) -> Result<FrameTimeline> {
 /// the take has no sound.
 pub fn audio_source(path: &Path) -> Option<(PathBuf, f64)> {
     let take = describe(path).ok()?;
-    let timing = x6b::read_audio_timing(&take)?;
-    let file = take.dir.join(&timing.file);
-    if !file.is_file() {
-        return None;
-    }
+    let (file, timing) = sound_of(&take)?;
     // The first frame's time needs the pair list; without it (a take that
     // was never opened) the first request's stamp is read alone.
     let t0 = match open(path) {
@@ -639,6 +701,20 @@ pub fn audio_source(path: &Path) -> Option<(PathBuf, f64)> {
     let lead = (t0 as i128 - timing.first_sample_ns as i128) as f64 * 1e-9;
     let priming = timing.codec_delay_samples as f64 / timing.sample_rate_hz.max(1) as f64;
     Some((file, lead + priming))
+}
+
+/// The take's sound file, where it has one. Reads the take's small files
+/// and does not open it: its pairs are not listed for this, which is what a
+/// take that only joins a list is asked.
+pub fn audio_file(path: &Path) -> Option<PathBuf> {
+    sound_of(&describe(path).ok()?).map(|(file, _)| file)
+}
+
+/// The sound file a take names, where it is there, and its timing record.
+fn sound_of(take: &Take) -> Option<(PathBuf, x6b::AudioTiming)> {
+    let timing = x6b::read_audio_timing(take)?;
+    let file = take.dir.join(&timing.file);
+    file.is_file().then_some((file, timing))
 }
 
 // ── Lens and motion ────────────────────────────────────────────────────
@@ -1790,6 +1866,70 @@ mod tests {
         // The first channel keeps its middle, the second lies wholly outside its circle.
         assert!(frame[..48].iter().any(|v| *v != 64) && frame[..48].iter().any(|v| *v == 64) && frame[48..].iter().all(|v| *v == 64));
         assert_eq!(area.outside(), frame.iter().filter(|v| **v == 64).count());
+    }
+
+    /// A take's sound file is found from its small files alone: nothing of
+    /// its capture is read for it, so a take whose capture does not list
+    /// names its sound all the same. Where the picture starts in the sound
+    /// takes the capture's list.
+    #[test]
+    fn a_takes_sound_file_is_found_without_listing_its_frames() {
+        let dir = std::env::temp_dir().join(format!("vr180-take-sound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(x6b::CLIP_FILE), r#"{"layout":"paired-bayer-v1","fps_setting":60,"size":[3840,3840],"audio_file":"audio.wav","audio_timing":"audio-info.json"}"#).unwrap();
+        // Two blocks that are no record.
+        std::fs::write(dir.join(x6b::CAPTURE_FILE), vec![0u8; 8192]).unwrap();
+        std::fs::write(dir.join(x6b::SEAL_FILE), r#"{"fps_setting":60,"request_window":[1,1],"received_pairs":1,"pairs":1,"bytes":8192}"#).unwrap();
+        std::fs::write(dir.join("audio-info.json"), r#"{"file":"audio.wav","channels":4,"sample_rate_hz":48000,"sample_frames":48000,"first_sample_counter_ns":1000}"#).unwrap();
+        // The file the record names is not there: no sound.
+        assert_eq!(audio_file(&dir), None);
+        std::fs::write(dir.join("audio.wav"), b"RIFF").unwrap();
+        assert_eq!(audio_file(&dir), Some(dir.join("audio.wav")));
+        // One of the take's own files names the take as well.
+        assert_eq!(audio_file(&dir.join(x6b::CAPTURE_FILE)), Some(dir.join("audio.wav")));
+        assert!(open(&dir).is_err());
+        assert_eq!(audio_source(&dir), None);
+        // No listing is left running for it.
+        assert!(listings().iter().all(|(of, _)| *of != dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// While the take that comes first is being listed, the listing of
+    /// another stands still; it goes on when that one is done, and the
+    /// first take's own listing is never held.
+    #[test]
+    fn a_listing_stands_still_for_the_take_that_comes_first() {
+        let (first, other) = (PathBuf::from("/takes/listed-first"), PathBuf::from("/takes/listed-after"));
+        list_first(Some(first.clone()));
+        // Not being listed: nobody waits for it.
+        stand_still_for_the_first(&other);
+        let listing = Listing(first.clone());
+        listing.at(0.25);
+        stand_still_for_the_first(&first);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let held = std::thread::spawn({
+            let other = other.clone();
+            move || {
+                stand_still_for_the_first(&other);
+                let _ = tx.send(());
+            }
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(150)).is_err(), "the other listing went on");
+        assert_eq!(listings().iter().find(|(dir, _)| *dir == first).map(|(_, at)| *at), Some(0.25));
+        // The listing ends, however it ends: the other goes on.
+        drop(listing);
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok(), "the other listing stayed held");
+        held.join().unwrap();
+        assert!(listings().iter().all(|(dir, _)| *dir != first));
+        // One that has read nothing for a long while holds nobody.
+        progress_slot().lock().unwrap().insert(first.clone(), (0.25, std::time::Instant::now() - FIRST_HOLDS_FOR));
+        stand_still_for_the_first(&other);
+        // No take comes first: nothing is held.
+        let listing = Listing(first.clone());
+        listing.at(0.5);
+        list_first(None);
+        stand_still_for_the_first(&other);
     }
 
     const SAMPLES: &str = "/Volumes/Database/x6/1115 raw video";

@@ -15,6 +15,11 @@ impl App {
         let list_id = egui::Id::new("source_clip_list");
         let reorder = self.batch.len() > 1;
         let mut moved: Option<crate::reorder::Move> = None;
+        // The raw takes whose frames are not listed yet say so in their rows.
+        let (waiting, listing) = takes_being_listed();
+        if !waiting.is_empty() || !listing.is_empty() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        }
         if !self.batch.is_empty() {
             for (i, item) in self.batch.iter().enumerate() {
                 let row = ui.horizontal(|ui| {
@@ -61,6 +66,12 @@ impl App {
                         };
                         ui.label(RichText::new(text).small().color(col));
                     }
+                    if let Some(text) = Some(item).filter(|b| b.ready() && b.source_kind.is_raw_video())
+                        .and_then(|b| listing_label(&b.path, &waiting, &listing))
+                    {
+                        ui.label(RichText::new(text).small().color(Color32::GRAY))
+                            .on_hover_text(tr(TAKE_INDEX_HOVER));
+                    }
                     // Status chip (only interesting once exports ran).
                     if item.status != BatchStatus::Idle {
                         let col = match &item.status {
@@ -94,6 +105,13 @@ impl App {
                 }
             }
             ui.add_space(2.0);
+        }
+        // Files that were opened and are still being read ([`Self::poll_import`]).
+        if !self.import_reading.is_empty() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new(tr("Reading what was opened…")).small().color(Color32::GRAY));
+            });
         }
         // Deferred: the picker must not run inside the egui frame (see
         // the `dialog_tx` field comment).

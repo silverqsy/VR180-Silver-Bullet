@@ -151,6 +151,8 @@ impl App {
         self.merge_groups.clear();
         self.active_clip = None;
         self.pending_import = None;
+        // (Files opened into the list that is replaced: they are let go.)
+        self.import_reading.clear();
         self.import_notice = None;
         self.last_batch_summary = None;
         self.join_notice = None;
@@ -260,6 +262,9 @@ impl App {
             return;
         }
         let fps = facts.fps;
+        if facts.source_kind.is_raw_video() {
+            list_takes_ahead([path.clone()], &self.egui_ctx);
+        }
         self.batch[idx].take_facts(path.clone(), facts);
         // The take is not at hand and a copy of it is read in its place: the project's trim, set on the take,
         // lies in the copy where the copy lies in the take.

@@ -201,6 +201,26 @@ picture, the order of the eyes and the stabilization were right with the
   point and went back to the in point, the sound played on past the out
   point. It goes back with the picture now.
 
+### Opening clips: the window does not wait
+
+- **Many clips at once.** Files that are dropped on the window, picked, or
+  named at launch are read on a thread, and the list takes them in when
+  that is done; a line under the list says so meanwhile. Until now the
+  window stood still while each clip's header was read, which on a network
+  drive is seconds for a folder of clips.
+- **Insta360 X6 raw takes: the frame index.** The first time a raw take is
+  opened, the place of each of its frames in the capture is read, one read
+  a frame, and kept on the computer from then on. On a network drive with
+  spinning disks that first time is about a minute for a take of 60 GB.
+  It was done as the take joined the list, with the window standing still:
+  twenty new takes opened together left the app not responding for a
+  quarter of an hour. It is done on threads now, two takes at a time, from
+  the moment the takes join the list, a project's takes included. A take's
+  row says how far its index has come (**indexing 42%**, **to be
+  indexed**), and the preview says the same of a take that is clicked
+  before its index is there; the clicked take is not held up by the ones
+  ahead of it.
+
 ## 2.6.0 — 2026-11-24
 
 ### Insta360 X6: raw video

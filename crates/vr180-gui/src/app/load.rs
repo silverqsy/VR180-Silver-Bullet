@@ -26,6 +26,25 @@ pub(super) struct PendingImport {
     pub(super) groups: Vec<ImportGroup>,
     /// First picked path — re-activated after the import completes.
     pub(super) first: PathBuf,
+    /// What the files say ([`ImportRead::facts`]).
+    pub(super) facts: std::collections::HashMap<PathBuf, Option<ClipFacts>>,
+}
+
+/// What was opened, read on a thread ([`App::open_paths`]): the recordings
+/// it comes to, and what the file of every clip that may join the list
+/// says of itself (`None`: not a source the app exports, or not readable).
+pub(super) struct ImportRead {
+    pub(super) groups: Vec<ImportGroup>,
+    /// First picked path (`None`: nothing of what was opened is a clip).
+    pub(super) first: Option<PathBuf>,
+    /// What was left out and why ([`resolve_raw_takes`]).
+    pub(super) notice: Option<String>,
+    pub(super) facts: std::collections::HashMap<PathBuf, Option<ClipFacts>>,
+}
+
+/// An import whose files are being read ([`App::poll_import`]).
+pub(super) struct ImportReading {
+    pub(super) rx: Receiver<ImportRead>,
 }
 
 pub(super) fn raw_take_of_one_lens(kind: vr180_pipeline::SourceKind, path: &std::path::Path) -> bool {
@@ -80,6 +99,84 @@ pub(super) fn resolve_raw_takes(paths: Vec<PathBuf>) -> (Vec<PathBuf>, Option<St
         notes.push(format!("{}: an archive copy of a take that is opened with it, left out", clip_label(copy)));
     }
     (out, (!notes.is_empty()).then(|| notes.join("\n")))
+}
+
+/// Raw takes that wait for their frames to be listed ahead of their first
+/// use ([`list_takes_ahead`]), and the threads that list them.
+#[derive(Default)]
+pub(super) struct TakesToList {
+    pub(super) waiting: std::collections::VecDeque<PathBuf>,
+    pub(super) workers: usize,
+}
+
+pub(super) fn takes_to_list() -> std::sync::MutexGuard<'static, TakesToList> {
+    static QUEUE: std::sync::OnceLock<std::sync::Mutex<TakesToList>> = std::sync::OnceLock::new();
+    QUEUE.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// How many takes are listed at once. A listing reads one header for each
+/// frame, and each is a seek on drives that seek: two at once leave such
+/// drives time for the clip that is playing.
+pub(super) const TAKES_LISTED_AT_ONCE: usize = 2;
+
+/// List the frames of the raw takes at `takes` on threads, in this order,
+/// so that nothing waits for it later. A take's frames are listed the first
+/// time it is opened and the list is kept from then on
+/// (`vr180_pipeline::x6_raw::open`); on a network drive that first time is
+/// about a minute for 60 GB. A take that is loaded meanwhile is listed by
+/// its own load at once, and the two share the one listing. `repaint`: the
+/// window to wake when a take is done.
+pub(super) fn list_takes_ahead(takes: impl IntoIterator<Item = PathBuf>, repaint: &egui::Context) {
+    let mut queue = takes_to_list();
+    for take in takes {
+        if !queue.waiting.contains(&take) {
+            queue.waiting.push_back(take);
+        }
+    }
+    // (A thread that is listing a take has taken it out of the queue: as
+    // many more start as there is room for and as there are takes waiting.)
+    for _ in 0..TAKES_LISTED_AT_ONCE.saturating_sub(queue.workers).min(queue.waiting.len()) {
+        queue.workers += 1;
+        let repaint = repaint.clone();
+        std::thread::spawn(move || loop {
+            // (Leaving and finding nothing to do are one step: a take that
+            // comes in is either seen here or starts a thread of its own.)
+            let take = {
+                let mut queue = takes_to_list();
+                match queue.waiting.pop_front() {
+                    Some(take) => take,
+                    None => {
+                        queue.workers -= 1;
+                        return;
+                    }
+                }
+            };
+            // A reader that gives up on a take must not end the listing of the rest.
+            match std::panic::catch_unwind(|| vr180_pipeline::x6_raw::open(&take).map(|_| ())) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::warn!("raw take {}: its frames were not listed ahead of its use: {e}", take.display()),
+                Err(_) => tracing::warn!("raw take {}: its frames were not listed ahead of its use", take.display()),
+            }
+            repaint.request_repaint();
+        });
+    }
+}
+
+/// The takes that wait for [`list_takes_ahead`], and the ones whose frames
+/// are being listed right now with how far each has come (0..1). Touches no
+/// file.
+pub(super) fn takes_being_listed() -> (Vec<PathBuf>, Vec<(PathBuf, f32)>) {
+    (takes_to_list().waiting.iter().cloned().collect(), vr180_pipeline::x6_raw::listings())
+}
+
+/// What a list entry says of its take's frame list while that is not there
+/// yet: how far the listing has come, or that it waits for it. `None`:
+/// nothing to say (listed, or not asked for).
+pub(super) fn listing_label(path: &std::path::Path, waiting: &[PathBuf], listing: &[(PathBuf, f32)]) -> Option<String> {
+    if let Some((_, at)) = listing.iter().find(|(dir, _)| dir == path) {
+        return Some(format!("{} {:.0}%", tr("indexing"), at.clamp(0.0, 1.0) * 100.0));
+    }
+    waiting.iter().any(|dir| dir == path).then(|| tr("to be indexed").to_string())
 }
 
 /// An async clip load in flight (see `App::load_pending`). The worker
@@ -165,6 +262,11 @@ impl App {
     /// the first picked becomes active); legacy non-fisheye sources
     /// (GoPro `.360` EAC) bypass the list and load directly, exactly as
     /// before — they aren't batchable.
+    ///
+    /// What the files are is read on a thread and taken in by
+    /// [`Self::poll_import`]: every clip is some tens of small reads, each
+    /// of which a network drive answers in its own time, and the window
+    /// does not wait for them (twenty raw takes on a busy drive: seconds).
     pub(super) fn open_paths(&mut self, paths: Vec<PathBuf>) {
         // A project file is opened as one (the first, if several came).
         let is_project = |p: &PathBuf| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(crate::project::EXTENSION));
@@ -172,17 +274,67 @@ impl App {
             self.request_project(ProjectAction::Open(project.clone()));
             return;
         }
+        let (tx, rx) = crossbeam_channel::bounded::<ImportRead>(1);
+        let repaint = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            // (A reader that gives up on a file drops `tx`: the import is let go.)
+            if let Ok(read) = std::panic::catch_unwind(|| Self::read_import(paths)) {
+                let _ = tx.send(read);
+            }
+            repaint.request_repaint();
+        });
+        self.import_reading.push_back(ImportReading { rx });
+    }
+
+    /// What was opened: the clips it comes to, and what their files say.
+    /// Touches the files; runs on a thread.
+    pub(super) fn read_import(paths: Vec<PathBuf>) -> ImportRead {
         let (paths, notice) = resolve_raw_takes(paths);
+        let groups = Self::group_imports(&paths);
+        // Every file that may join the list: a recording's first file if
+        // its files are merged, each picked file if they are not.
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        for path in groups.iter().flat_map(|g| g.picked.iter().chain(g.members.first())) {
+            if !candidates.contains(path) {
+                candidates.push(path.clone());
+            }
+        }
+        ImportRead { first: paths.first().cloned(), facts: ClipFacts::read_all(&candidates), groups, notice }
+    }
+
+    /// Take in the imports that have been read, in the order they were
+    /// opened. One that asks whether to merge its files holds the next
+    /// until it is answered.
+    pub(super) fn poll_import(&mut self, ctx: &egui::Context) {
+        while self.pending_import.is_none() {
+            let Some(reading) = self.import_reading.front() else { break };
+            match reading.rx.try_recv() {
+                Ok(read) => {
+                    self.import_reading.pop_front();
+                    self.take_import(read);
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                    break;
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    tracing::error!("import: the files that were opened could not be read");
+                    self.import_reading.pop_front();
+                }
+            }
+        }
+    }
+
+    pub(super) fn take_import(&mut self, read: ImportRead) {
+        let ImportRead { groups, first, notice, facts } = read;
         self.import_notice = notice;
-        if paths.is_empty() { return; }
-        let first = paths[0].clone();
-        let groups = self.group_imports(&paths);
+        let Some(first) = first else { return };
         // If anything looks like a multi-file recording, ask the user
         // whether to merge it; otherwise import every file straight away.
         if groups.iter().any(|g| g.mergeable()) {
-            self.pending_import = Some(PendingImport { groups, first });
+            self.pending_import = Some(PendingImport { groups, first, facts });
         } else {
-            self.apply_import(groups, false, first);
+            self.apply_import(groups, false, first, facts);
         }
     }
 
@@ -190,7 +342,7 @@ impl App {
     /// expand to their auto-detected chapters; a multi-selection of OSV
     /// files becomes ONE merge candidate (their segments can't be told
     /// from separate clips by name, so the user picks them explicitly).
-    pub(super) fn group_imports(&self, paths: &[PathBuf]) -> Vec<ImportGroup> {
+    pub(super) fn group_imports(paths: &[PathBuf]) -> Vec<ImportGroup> {
         use vr180_pipeline::SourceKind;
         let kind_of = |p: &std::path::Path|
             vr180_pipeline::source_kind::detect(p).unwrap_or(SourceKind::Unknown);
@@ -248,7 +400,8 @@ impl App {
     /// multi-file group into one clip; otherwise each PICKED file becomes
     /// its own clip. Records the per-clip segment choice in `merge_groups`
     /// so decode + export both honor it, then activates the first pick.
-    pub(super) fn apply_import(&mut self, groups: Vec<ImportGroup>, merge: bool, first: PathBuf) {
+    /// `facts`: what the files say, where that has been read ([`ImportRead`]).
+    pub(super) fn apply_import(&mut self, groups: Vec<ImportGroup>, merge: bool, first: PathBuf, facts: std::collections::HashMap<PathBuf, Option<ClipFacts>>) {
         let mut to_add: Vec<PathBuf> = Vec::new();
         let mut active_rep: Option<PathBuf> = None;
         for g in groups {
@@ -267,7 +420,7 @@ impl App {
                 }
             }
         }
-        self.add_batch_files(to_add);
+        self.add_batch_files(to_add, facts);
         let active = active_rep.unwrap_or(first);
         if let Some(idx) = self.batch.iter().position(|b| b.path == active) {
             self.select_clip(idx);
@@ -334,7 +487,7 @@ impl App {
             self.pending_import = None;
         } else if let Some(merge) = decision {
             let pending = self.pending_import.take().unwrap();
-            self.apply_import(pending.groups, merge, pending.first);
+            self.apply_import(pending.groups, merge, pending.first, pending.facts);
         }
     }
 
@@ -409,6 +562,9 @@ impl App {
         // second time instant" report).
         self.unload_clip(preserve_clip_settings);
         self.arm_session_guard();
+        // A raw take that has to be listed first is the one on its way to
+        // the screen: the takes listed ahead of their use wait for it.
+        vr180_pipeline::x6_raw::list_first(Some(path.clone()));
 
         // Resolve the segment list on the UI thread when it's a cheap
         // import-time choice (a HashMap lookup); otherwise leave it to the

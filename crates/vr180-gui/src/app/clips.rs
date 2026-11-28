@@ -54,14 +54,17 @@ pub(super) struct BatchItem {
 
 /// A clip's sound is four channels an Ambisonic or APAC track can be
 /// written from: the X6's 360° Audio (a clip's own or a raw take's), the
-/// QooCam's four capsules, a `.360`'s ambisonic track. Reads a header.
+/// QooCam's four capsules, a `.360`'s ambisonic track. Reads a header: of a
+/// raw take its sound file's, without opening the take (a take's frames are
+/// listed the first time it is opened, which takes a network drive a
+/// minute, and this runs for every clip that joins the list).
 pub(super) fn four_channel_sound(kind: vr180_pipeline::SourceKind, path: &std::path::Path) -> bool {
     use vr180_pipeline::audio::{probe_foa_aac, probe_spatial_4ch};
     use vr180_pipeline::SourceKind as K;
     let found = |info: vr180_pipeline::Result<Option<vr180_pipeline::audio::AmbisonicInfo>>| info.ok().flatten().is_some();
     match kind {
         K::Insta360Insv => found(probe_foa_aac(&vr180_pipeline::x6_pair::audio_source(path).0)),
-        K::X6Raw => vr180_pipeline::x6_raw::audio_source(path).is_some_and(|(file, _)| found(probe_foa_aac(&file))),
+        K::X6Raw => vr180_pipeline::x6_raw::audio_file(path).is_some_and(|file| found(probe_foa_aac(&file))),
         K::KandaoQoocam => found(probe_foa_aac(path)),
         K::GoProEac => found(probe_spatial_4ch(path)),
         _ => false,
@@ -122,7 +125,37 @@ pub(super) fn follow_the_mount(settings: &mut crate::decoder::Settings, detected
     }
 }
 
+/// How many raw takes' facts are read at once when several are opened
+/// ([`ClipFacts::read_all`]).
+const TAKES_READ_AT_ONCE: usize = 8;
+
 impl ClipFacts {
+    /// [`Self::read`] for each of `paths`. Those that are folders (raw
+    /// takes) are read several at a time: a take's facts are some forty
+    /// small reads, each a round trip to a network drive and a seek there.
+    /// Any other file is read after them, one after the other (a
+    /// Blackmagic clip's read starts its helper). Touches the files.
+    pub(super) fn read_all(paths: &[PathBuf]) -> std::collections::HashMap<PathBuf, Option<Self>> {
+        let (takes, files): (Vec<&PathBuf>, Vec<&PathBuf>) = paths.iter().partition(|p| p.is_dir());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let read = std::sync::Mutex::new(std::collections::HashMap::new());
+        std::thread::scope(|scope| {
+            for _ in 0..TAKES_READ_AT_ONCE.min(takes.len()) {
+                scope.spawn(|| loop {
+                    let Some(take) = takes.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { break };
+                    // (A take whose reader gives up is one that is not readable: it does not join the list.)
+                    let facts = std::panic::catch_unwind(|| Self::read(take)).unwrap_or(None);
+                    read.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert((*take).clone(), facts);
+                });
+            }
+        });
+        let mut read = read.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for file in files {
+            read.insert(file.clone(), Self::read(file));
+        }
+        read
+    }
+
     /// Read them. `None`: not a source the app exports, or not readable
     /// (said in the log). Touches the file: a clip of a project is read on
     /// a thread.
@@ -492,8 +525,11 @@ impl App {
     /// phase re-seeds to SROT/2 of the file's own fps and trim clears —
     /// unless it IS the currently loaded clip (its live values apply).
     /// If nothing is loaded yet, the first added clip becomes active.
-    pub(super) fn add_batch_files(&mut self, paths: Vec<PathBuf>) {
+    /// `facts`: what the files say, read ahead on a thread ([`ImportRead`]);
+    /// a file it does not name is read here.
+    pub(super) fn add_batch_files(&mut self, paths: Vec<PathBuf>, mut facts: std::collections::HashMap<PathBuf, Option<ClipFacts>>) {
         let mut first_new: Option<usize> = None;
+        let mut takes: Vec<PathBuf> = Vec::new();
         for path in paths {
             if self.batch.iter().any(|b| b.path == path) {
                 continue; // already in the list
@@ -508,7 +544,7 @@ impl App {
             {
                 continue;
             }
-            let Some(facts) = ClipFacts::read(&path) else { continue };
+            let Some(facts) = facts.remove(&path).unwrap_or_else(|| ClipFacts::read(&path)) else { continue };
             let ClipFacts { source_kind, fisheye_eye_w, fisheye_eye_h, x6, raw_one_lens, raw_frame, four_channel_sound, upside_down, .. } = facts;
             let take = facts.take.clone();
             let is_loaded_clip = self.loaded_path.as_deref() == Some(path.as_path());
@@ -554,6 +590,9 @@ impl App {
                 settings.camera_upside_down_auto = true;
             }
             follow_the_mount(&mut settings, upside_down);
+            if source_kind.is_raw_video() {
+                takes.push(path.clone());
+            }
             self.batch.push(BatchItem {
                 path,
                 fps: facts.fps,
@@ -582,6 +621,9 @@ impl App {
             }
             first_new.get_or_insert(self.batch.len() - 1);
         }
+        // The frames of the raw takes that came in are listed from here on,
+        // on threads: no click on one of them waits for that then.
+        list_takes_ahead(takes, &self.egui_ctx);
         // Nothing on screen yet → activate the first added clip so the
         // preview + sidebar have something to work on.
         if self.loaded_path.is_none() {
