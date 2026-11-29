@@ -152,6 +152,20 @@ picture, the order of the eyes and the stabilization were right with the
   whole view or the middle of the sensor. 2.6.0 read that frame only with
   every value kept, and refused such a take as one it did not know. It
   opens now, like a take of 6000 × 6000.
+- **Three more frames of the middle of the sensor.** A take whose eyes are
+  5504 × 5504 or 5120 × 5120 at 30 fps (a record for each eye, stored to
+  within one code value), or 3840 × 3840 of 10 bits at 60 fps (every value
+  kept), opens like the others: preview, development, stabilization, every
+  export, the camera original DNGs and an archive copy. Each holds the
+  middle of the lens's view at the sensor's own pixels, 140°, 131° and
+  100° across and as much up and down; outside it the view is empty, as
+  with the 4912 and the 3968 frame. The 10-bit frame of 3840 × 3840 is the
+  size of the 14-bit one that holds the whole view: the take states the
+  depth of its samples, and that tells the two apart. Until now each of
+  the three was refused as a take the app did not know. Checked on seven
+  takes: every frame of three of them decodes, and each frame lies on the
+  sensor where its take says, to the pixel (the sensor's fixed pattern in
+  it lies on that of a 5760 and of a 6000 frame, in both eyes).
 - **Enhanced frames in the Lens Space view.** A take whose frames were
   enhanced in a raw converter has the two larger sizes in the Lens Space
   view as well, **13120 × 6560** and **16384 × 8192**, under the choice

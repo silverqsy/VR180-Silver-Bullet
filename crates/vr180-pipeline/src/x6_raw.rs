@@ -32,16 +32,18 @@
 //! ([`crate::source_kind::is_single_eye`]): its frames are one 7680×7680
 //! eye, a pair's left with no right, under that lens's calibration entry.
 //!
-//! A paired take of another frame size ([`x6b::Layout::PairedOf`]) is a
-//! paired take in everything but its frame: 5504×5504 holds more of the
-//! sensor than the video frame, scaled; 4912×4912 and 3968×3968 hold the
-//! middle of it at its own pixels, a crop of the lens's view.
+//! A paired take of another frame ([`x6b::Layout::PairedOf`]) is a paired
+//! take in everything but its frame: 5504×5504 holds more of the sensor
+//! than the video frame, scaled; 4912×4912, 3968×3968 and the 10-bit
+//! 3840×3840 hold the middle of it at its own pixels, a crop of the lens's
+//! view.
 //!
 //! A take with a record for each eye ([`x6b::Layout::EyeRecords`]) is a
 //! paired take too: its pairs are the two sensors' frames whose exposures
 //! started together, each pair two records of the capture. 5760×5760 and
 //! 6000×6000 hold either the sensor's whole view, scaled, or the middle of
-//! it at its own pixels; 4608×3968 is a wider than tall part of the middle.
+//! it at its own pixels; 5504×5504 and 5120×5120 hold the middle at its own
+//! pixels; 4608×3968 is a wider than tall part of the middle.
 //!
 //! The frames are the sensor's linear values (black level subtracted, white
 //! level at 1.0, no white balance): they need the raw development stage of
@@ -929,6 +931,11 @@ pub struct CaptureTiming {
 /// the readout around it, top row first. A take without the record states
 /// nothing: the pose is sampled at the stamp and rows are not corrected.
 ///
+/// A frame that is a window of what the sensor puts out starts below the
+/// row the stamp is of: its centre row comes later by the rows above the
+/// window ([`x6b::EyeReadout::first_row_ns`]; 64 rows, a quarter of a
+/// millisecond, in the one frame that has any: the 10-bit 3840×3840).
+///
 /// Measured on six takes with the camera in the hand (features tracked in
 /// the sensor picture against the gyro through the lens model): the fitted
 /// readout is the record's (14.26–14.54 ms for its 14.556, 15.38 for
@@ -943,8 +950,10 @@ pub struct CaptureTiming {
 /// is the content time. What then remains is the gyro's own lag, which no
 /// take states: [`GYRO_OFFSET_MS`] stands in for it.
 pub fn capture_timing(take: &Take) -> CaptureTiming {
-    let readout_ms = x6b::read_sensor_readout(take).map(|eyes| (eyes[0].first_to_last_row_ns * 1e-6) as f32);
-    CaptureTiming { readout_ms, stamp_to_content_ms: readout_ms.map_or(0.0, |r| r as f64 * 0.5) }
+    let readout = x6b::read_sensor_readout(take).map(|eyes| eyes[0]);
+    let readout_ms = readout.map(|eye| (eye.first_to_last_row_ns * 1e-6) as f32);
+    let first_row_ms = readout.map_or(0.0, |eye| eye.first_row_ns * 1e-6);
+    CaptureTiming { readout_ms, stamp_to_content_ms: readout_ms.map_or(0.0, |r| first_row_ms + r as f64 * 0.5) }
 }
 
 /// The accelerometer (m/s²) at each gyro sample's time, and the gyro
@@ -2566,6 +2575,31 @@ mod tests {
         // Its rows: the record's line period over the rows read.
         assert!((capture_timing(&small).readout_ms.unwrap() - 4000.0 * 3967.0 * 1e-6).abs() < 1e-4);
         assert_eq!(bayer_of(&small), BayerLayout { cfa: x6b::CFA, black: 64.0, white: 1023.0, neutral: BAYER.neutral });
+        // The 10-bit 3840×3840: a window of the same output, 64 rows down. Part of the view, around the
+        // sensor's middle; its centre row is sampled later by those 64 rows as well as by half its own rows.
+        write(eye([2112, 6079], 1, [1640, 0, 4912, 3968], [4912, 3968], Some([536, 64, 3840, 3840])));
+        let narrow = take(Layout::PairedOf(frame(3840)), 3840, Some("r.json"));
+        let g = lens_meta(&narrow).stream_geometry(3840, 3840, X6ViewChoice::Auto);
+        assert_eq!((g.scale_x, g.scale_y, g.origin_x, g.origin_y, g.cropped), (1.0, 1.0, 1952.0, 1952.0, true));
+        let t = capture_timing(&narrow);
+        assert!((t.readout_ms.unwrap() as f64 - 4000.0 * 3839.0 * 1e-6).abs() < 1e-4, "{t:?}");
+        assert!((t.stamp_to_content_ms - (64.0 * 4000.0 + 0.5 * 4000.0 * 3839.0) * 1e-6).abs() < 1e-5, "{t:?}");
+        // The 14-bit frame of that size, by the record of the binned sensor, is the whole view at half the scale.
+        write(eye([256, 7935], 2, [128, 0, 3840, 3840], [3840, 3840], None));
+        let g = lens_meta(&take(Layout::Paired, 3840, Some("r.json"))).stream_geometry(3840, 3840, X6ViewChoice::Auto);
+        assert_eq!((g.scale_x, g.origin_x, g.cropped), (0.5, 32.0, false));
+        // Frames with a record for each eye, the sensor's own pixels around its middle: 5504×5504 and 5120×5120.
+        for (frame, side, first_row) in [(x6b::EYE_FRAMES[3], 5504u32, 1344u32), (x6b::EYE_FRAMES[4], 5120, 1536)] {
+            write(eye([first_row, first_row + side - 1], 1, [first_row, 0, side, side], [side, side], Some([0, 0, side, side])));
+            let of_eyes = take(Layout::EyeRecords(frame), side, Some("r.json"));
+            let g = lens_meta(&of_eyes).stream_geometry(side, side, X6ViewChoice::Auto);
+            let origin = (first_row - 224) as f64;
+            assert_eq!((g.scale_x, g.scale_y, g.origin_x, g.origin_y, g.cropped), (1.0, 1.0, origin, origin, true), "{side}");
+            // The middle of the frame is the middle of the calibration's frame.
+            assert_eq!(origin + side as f64 / 2.0, 3872.0);
+            let t = capture_timing(&of_eyes);
+            assert!((t.stamp_to_content_ms - 0.5 * 4000.0 * (side as f64 - 1.0) * 1e-6).abs() < 1e-5, "{side}: {t:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

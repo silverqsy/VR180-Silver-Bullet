@@ -82,10 +82,15 @@
 //! A paired take may hold frames of another size ([`PAIRED_FRAMES`]), which
 //! `clip.json` states with the sample format (`size`, `sensor_bits`,
 //! `cfa_pattern`, `black_level`, `white_level`, and `encoded_bayer_size`
-//! where the tiles are coded on a larger canvas): 5504×5504 or 3968×3968
-//! samples of 10 bits, or 4912×4912 of 14 bits, every sensor value kept.
-//! Their records have the paired header with 16 tiles an eye and a zero
-//! where the threshold was, and 32 payload lengths.
+//! where the tiles are coded on a larger canvas): 5504×5504, 3968×3968 or
+//! 3840×3840 samples of 10 bits, or 4912×4912 of 14 bits, every sensor
+//! value kept. Their records have the paired header with 16 tiles an eye
+//! and a zero where the threshold was, and 32 payload lengths.
+//!
+//! The 10-bit frame of 3840×3840 (the middle of the sensor at its own
+//! pixels, at 60 fps) is the size of the 14-bit frame the top of this page
+//! describes. `sensor_bits` tells the two apart: a take of the 10-bit frame
+//! states 10, a take of the 14-bit frame states no depth.
 //!
 //! - `X6D5B02\0` (the 10-bit frames): a tile is a predictor stream in the
 //!   block layout of `X6S8B02` and nothing else, a symbol is the sample.
@@ -96,10 +101,11 @@
 //! ## A record for each eye
 //!
 //! A take may store each sensor's frame as a record of its own (`layout`
-//! `paired-bayer-eye-records-v2`): 5760×5760 or 6000×6000 samples at 30
-//! fps, or 4608×3968 at 60 fps, of 10 bits (black 64, white 1023). A record
-//! is a 4096-byte header, the frame's stripes one after the other, and
-//! zeros up to the next 4096-byte boundary. The header:
+//! `paired-bayer-eye-records-v2`): 5120×5120, 5504×5504, 5760×5760 or
+//! 6000×6000 samples at 30 fps, or 4608×3968 at 60 fps, of 10 bits (black
+//! 64, white 1023). A record is a 4096-byte header, the frame's stripes one
+//! after the other, and zeros up to the next 4096-byte boundary. The
+//! header:
 //!
 //! | at | type | |
 //! |---|---|---|
@@ -139,7 +145,10 @@
 //! - `X6C9Q02\0`: 4608×3968 of the same at 60 fps, to within one code
 //!   value.
 //! - `X6F5Q02\0`: the frame of `X6F5O02`, stored to within one code value.
-//! - `X6C5Q02\0`: the frame of `X6C5O02`, stored to within one code value.
+//! - `X6C5Q02\0`: 5760×5760, 5504×5504 or 5120×5120 of the middle of the
+//!   sensor at its own pixels, to within one code value. The signature does
+//!   not say which of the three: the frame is the one `clip.json` states,
+//!   and every record's header has its size.
 //!
 //! "To within one code value": a symbol is the value itself up to 84,
 //! `84 + (value − 84 + 1) / 2` up to 895 and `value − 406` from 896, and
@@ -286,7 +295,7 @@ pub const FRAMES_FILE: &str = "frames.jsonl";
 pub const RECORD_LIST_FILE: &str = "frame-index.csv";
 pub const FRAME_LIST_FILE: &str = "frames.csv";
 
-/// A frame both sensors may record besides 3840×3840.
+/// A frame both sensors may record besides the 14-bit one of 3840×3840.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PairedFrame {
     /// Samples a side.
@@ -304,15 +313,21 @@ impl PairedFrame {
 
     /// The frame rate settings this frame is recorded at.
     fn rates(self) -> &'static [u32] {
-        if self.side == 3968 { &[50, 60] } else { &[30] }
+        match self.side {
+            3968 => &[50, 60],
+            3840 => &[60],
+            _ => &[30],
+        }
     }
 }
 
-/// The frames a paired take may hold besides 3840×3840.
-pub const PAIRED_FRAMES: [PairedFrame; 3] = [
+/// The frames a paired take may hold besides the 14-bit one of 3840×3840.
+/// The last is that frame's size at another depth: [`Layout::of_clip`].
+pub const PAIRED_FRAMES: [PairedFrame; 4] = [
     PairedFrame { side: 5504, coded: 5504, bits: 10 },
     PairedFrame { side: 4912, coded: 4928, bits: 14 },
     PairedFrame { side: 3968, coded: 3968, bits: 10 },
+    PairedFrame { side: 3840, coded: 3840, bits: 10 },
 ];
 
 /// A frame each sensor records as a record of its own.
@@ -333,13 +348,21 @@ impl EyeFrame {
     pub fn stripes(self) -> usize {
         (self.height as usize).div_ceil(Self::STRIPE_ROWS)
     }
+
+    /// One of the square frames of the middle of the sensor that share a
+    /// signature ([`Profile::EyeNative5kNear`]): 5760, 5504 or 5120 a side.
+    fn of_5k(self) -> bool {
+        [EYE_FRAMES[0], EYE_FRAMES[3], EYE_FRAMES[4]].contains(&self)
+    }
 }
 
 /// The frames a take with a record for each eye may hold.
-pub const EYE_FRAMES: [EyeFrame; 3] = [
+pub const EYE_FRAMES: [EyeFrame; 5] = [
     EyeFrame { width: 5760, height: 5760, coded: 5760 },
     EyeFrame { width: 6000, height: 6000, coded: 6016 },
     EyeFrame { width: 4608, height: 3968, coded: 4608 },
+    EyeFrame { width: 5504, height: 5504, coded: 5504 },
+    EyeFrame { width: 5120, height: 5120, coded: 5120 },
 ];
 
 /// How a capture holds its frames.
@@ -350,7 +373,7 @@ pub enum Layout {
     /// One sensor (`channel`: the channel a paired take stores it as): a
     /// 7680×7680 frame per record, 10 bits.
     Single { channel: usize },
-    /// Both sensors, a frame of another size of each per record.
+    /// Both sensors, a frame of another size or depth of each per record.
     PairedOf(PairedFrame),
     /// Both sensors, each one's frame a record of its own, 10 bits. A pair
     /// is two records ([`PairEntry::other`]).
@@ -370,7 +393,9 @@ impl Layout {
     /// The layout a `clip.json` states (`eye` names a single layout's
     /// sensor, `size` a paired layout's frame: one this module does not
     /// know reads as the 3840×3840 layout, or as a frame of that size with
-    /// a record for each eye, and [`read_take`] then names it).
+    /// a record for each eye, and [`read_take`] then names it). A paired
+    /// frame of 3840×3840 is the 10-bit one of [`PAIRED_FRAMES`] where the
+    /// take states that depth (`sensor_bits`), else the 14-bit layout.
     fn of_clip(clip: &serde_json::Value) -> Option<Self> {
         let size = |k: &str| -> Option<(u64, u64)> {
             let a = clip.get(k)?.as_array()?;
@@ -378,7 +403,10 @@ impl Layout {
         };
         match clip.get("layout").and_then(|l| l.as_str())? {
             "paired-bayer-v1" => {
-                let frame = size("size").and_then(|(w, h)| PAIRED_FRAMES.into_iter().find(|f| (w, h) == (f.side as u64, f.side as u64)));
+                let bits = clip.get("sensor_bits").and_then(|b| b.as_u64());
+                let frame = size("size").and_then(|(w, h)| PAIRED_FRAMES.into_iter().find(|f| {
+                    (w, h) == (f.side as u64, f.side as u64) && (f.side as usize != EYE_SIDE || bits == Some(f.bits as u64))
+                }));
                 Some(frame.map_or(Self::Paired, Self::PairedOf))
             }
             "single-bayer-v1" => match clip.get("eye").and_then(|e| e.as_str())? {
@@ -546,9 +574,11 @@ pub enum Profile {
     /// The frame of [`Self::EyeScaled`], 5760×5760 of the whole view, stored
     /// to within one code value.
     EyeScaled5760Near,
-    /// The frame of [`Self::EyeNative`], 5760×5760 of the middle of the
-    /// sensor, stored to within one code value.
-    EyeNative5760Near,
+    /// The middle of the sensor at its own pixels, a frame of 5760×5760
+    /// (that of [`Self::EyeNative`]), 5504×5504 or 5120×5120, stored to
+    /// within one code value. One signature for the three: the frame is the
+    /// take's ([`EyeFrame::of_5k`]).
+    EyeNative5kNear,
     /// A record of an archive copy, of a take in any layout: its samples
     /// are pictures the pipeline decodes ([`ArchiveHeader`]).
     Archive,
@@ -560,7 +590,7 @@ impl Profile {
         Self::Exact30, Self::Mid50, Self::Raised50, Self::Coarse60, Self::Raised60, Self::Single10, Self::Single10Split,
         Self::Frame10, Self::Frame14,
         Self::EyeScaled, Self::EyeScaledNear, Self::EyeNative, Self::EyeNativeNear, Self::EyeWideNear,
-        Self::EyeScaled5760Near, Self::EyeNative5760Near,
+        Self::EyeScaled5760Near, Self::EyeNative5kNear,
         Self::Archive,
     ];
 
@@ -582,7 +612,7 @@ impl Profile {
             Self::EyeNativeNear => b"X6C6Q02\0",
             Self::EyeWideNear => b"X6C9Q02\0",
             Self::EyeScaled5760Near => b"X6F5Q02\0",
-            Self::EyeNative5760Near => b"X6C5Q02\0",
+            Self::EyeNative5kNear => b"X6C5Q02\0",
             Self::Archive => ARCHIVE_SIGNATURE,
         }
     }
@@ -596,9 +626,8 @@ impl Profile {
             (Self::Single10 | Self::Single10Split, Layout::Single { .. }) => fps == 30,
             (Self::Frame10, Layout::PairedOf(frame)) => frame.bits == 10 && frame.rates().contains(&fps),
             (Self::Frame14, Layout::PairedOf(frame)) => frame.bits == 14 && frame.rates().contains(&fps),
-            (Self::EyeScaled | Self::EyeNative | Self::EyeScaled5760Near | Self::EyeNative5760Near, Layout::EyeRecords(frame)) => {
-                frame == EYE_FRAMES[0] && fps == 30
-            }
+            (Self::EyeScaled | Self::EyeNative | Self::EyeScaled5760Near, Layout::EyeRecords(frame)) => frame == EYE_FRAMES[0] && fps == 30,
+            (Self::EyeNative5kNear, Layout::EyeRecords(frame)) => frame.of_5k() && fps == 30,
             (Self::EyeScaledNear | Self::EyeNativeNear, Layout::EyeRecords(frame)) => frame == EYE_FRAMES[1] && fps == 30,
             (Self::EyeWideNear, Layout::EyeRecords(frame)) => frame == EYE_FRAMES[2] && fps == 60,
             // An archive copy keeps its take's layout and frame rate, whatever they are.
@@ -621,7 +650,7 @@ impl Profile {
             Self::EyeNativeNear => Some((61, NEAR)),
             Self::EyeWideNear => Some((36, NEAR)),
             Self::EyeScaled5760Near => Some((83, NEAR)),
-            Self::EyeNative5760Near => Some((61, NEAR)),
+            Self::EyeNative5kNear => Some((61, NEAR)),
             _ => None,
         }
     }
@@ -665,7 +694,7 @@ impl Profile {
             Self::Single10 | Self::Single10Split | Self::Frame10 | Self::EyeScaled | Self::EyeNative => &[(0, 1, 1024)],
             Self::Frame14 => &[(0, 1, 1024), (1024, 16, 960)],
             // Every value up to 84 and from 896, every other one between them.
-            Self::EyeScaledNear | Self::EyeNativeNear | Self::EyeWideNear | Self::EyeScaled5760Near | Self::EyeNative5760Near => {
+            Self::EyeScaledNear | Self::EyeNativeNear | Self::EyeWideNear | Self::EyeScaled5760Near | Self::EyeNative5kNear => {
                 &[(0, 1, 85), (86, 2, 405), (896, 1, 128)]
             }
             // Its values are in every record's own header.
@@ -2741,6 +2770,9 @@ pub struct EyeReadout {
     pub line_period_ns: f64,
     /// From the frame's first row to its last, ns.
     pub first_to_last_row_ns: f64,
+    /// From the frame's stamp to the start of its first row, ns
+    /// ([`EyeWindow::first_row_ns`]).
+    pub first_row_ns: f64,
 }
 
 /// Where one eye's frame sits on its sensor, as the take's sensor record
@@ -2754,6 +2786,9 @@ pub struct EyeWindow {
     pub scale: (f64, f64),
     /// Sensor rows the frame was read from, top to bottom.
     pub rows_read: f64,
+    /// Sensor rows read before the frame's first: those of the sensor's
+    /// output that lie above the frame, where it is a window of that output.
+    pub rows_before: f64,
     /// From one of those rows' start to the next, ns.
     pub line_period_ns: f64,
     /// From the first of them to the last, where the record states it, ns.
@@ -2768,6 +2803,15 @@ impl EyeWindow {
     pub fn first_to_last_row_ns(&self) -> f64 {
         let rows = self.line_period_ns * (self.rows_read - 1.0);
         self.stated_span_ns.filter(|s| (s - rows).abs() <= rows * 0.01).unwrap_or(rows)
+    }
+
+    /// From the frame's stamp to the start of its first row, ns. The stamp
+    /// is of the first row the sensor puts out; a frame that is a window of
+    /// that output starts the rows above it later, a line period each. (A
+    /// sensor record that names such a window gives the same figure as
+    /// `recorded_first_row_offset_from_output_first_row_ns`.)
+    pub fn first_row_ns(&self) -> f64 {
+        self.line_period_ns * self.rows_before
     }
 }
 
@@ -2831,6 +2875,7 @@ pub fn read_sensor_windows(take: &Take) -> Option<[EyeWindow; 2]> {
             ),
             scale: (scale / bin[0], scale / bin[1]),
             rows_read: take.height as f64 / scale,
+            rows_before: window[1] / scale,
             line_period_ns: line,
             stated_span_ns: e.get("rolling_shutter_first_to_last_row_ns").and_then(|x| x.as_f64()),
         };
@@ -2844,12 +2889,14 @@ pub fn read_sensor_windows(take: &Take) -> Option<[EyeWindow; 2]> {
 
 /// The row timing of the take's two eyes (channel 0, then 1) from its
 /// sensor record ([`read_sensor_windows`]): a frame's stamp is the start of
-/// its first row's exposure and every row the sensor reads starts a line
-/// period after the one above it. `None` when the take has no such record,
+/// the exposure of the first row the sensor puts out, and every row the
+/// sensor reads starts a line period after the one above it. That first row
+/// is the frame's own, but for a frame that is a window of the output
+/// ([`EyeWindow::first_row_ns`]). `None` when the take has no such record,
 /// or the record is of another frame.
 pub fn read_sensor_readout(take: &Take) -> Option<[EyeReadout; 2]> {
     if let Some(eyes) = read_sensor_windows(take) {
-        return Some(eyes.map(|w| EyeReadout { line_period_ns: w.line_period_ns, first_to_last_row_ns: w.first_to_last_row_ns() }));
+        return Some(eyes.map(|w| EyeReadout { line_period_ns: w.line_period_ns, first_to_last_row_ns: w.first_to_last_row_ns(), first_row_ns: w.first_row_ns() }));
     }
     // A record that states the timing without the sensor's windows: of the
     // take's own frame, read row for row.
@@ -2869,7 +2916,7 @@ pub fn read_sensor_readout(take: &Take) -> Option<[EyeReadout; 2]> {
         let rows = line * (take.height as f64 - 1.0);
         let span = e.get("rolling_shutter_first_to_last_row_ns").and_then(|x| x.as_f64())
             .filter(|s| (s - rows).abs() <= rows * 0.01).unwrap_or(rows);
-        (line.is_finite() && line > 0.0 && span < 1e9).then_some(EyeReadout { line_period_ns: line, first_to_last_row_ns: span })
+        (line.is_finite() && line > 0.0 && span < 1e9).then_some(EyeReadout { line_period_ns: line, first_to_last_row_ns: span, first_row_ns: 0.0 })
     };
     match take.layout {
         Layout::Paired | Layout::PairedOf(_) | Layout::EyeRecords(_) => Some([eye("CAM0")?, eye("CAM1")?]),
@@ -4146,13 +4193,17 @@ mod tests {
         PAIRED_FRAMES.into_iter().find(|f| f.side == side).expect("a frame of that side")
     }
 
-    /// Paired takes of the other frame sizes: each reads as its own layout
-    /// with the sample format it states, its records decode to what was
-    /// stored tile for tile (the 4912 frame out of its larger canvas), and a
+    /// Paired takes of the other frames: each reads as its own layout with
+    /// the sample format it states, its records decode to what was stored
+    /// tile for tile (the 4912 frame out of its larger canvas), and a
     /// signature belongs to the frames of its own depth and frame rates.
+    /// The 10-bit frame of 3840 is one of them.
     #[test]
     fn a_paired_take_of_another_frame_size_reads_and_decodes() {
-        for (side, fps, profile, levels) in [(5504u16, 30u32, Profile::Frame10, (64u16, 1023u16)), (4912, 30, Profile::Frame14, (1024, 16368)), (3968, 60, Profile::Frame10, (64, 1023))] {
+        for (side, fps, profile, levels) in [
+            (5504u16, 30u32, Profile::Frame10, (64u16, 1023u16)), (4912, 30, Profile::Frame14, (1024, 16368)), (3968, 60, Profile::Frame10, (64, 1023)),
+            (3840, 60, Profile::Frame10, (64, 1023)),
+        ] {
             let frame = frame_of(side);
             let layout = Layout::PairedOf(frame);
             let format = Format { layout, fps };
@@ -4206,7 +4257,7 @@ mod tests {
     /// tail cut short.
     #[test]
     fn a_record_of_another_frame_size_is_checked() {
-        let (wide, crop, small) = (frame_of(5504), frame_of(4912), frame_of(3968));
+        let (wide, crop, small, narrow) = (frame_of(5504), frame_of(4912), frame_of(3968), frame_of(3840));
         let at = |frame: PairedFrame, fps: u32| Format { layout: Layout::PairedOf(frame), fps };
         // Signatures: the 10-bit one for the 10-bit frames at their rates, the 14-bit one for the 14-bit frame.
         for (signature, format, want) in [
@@ -4215,6 +4266,9 @@ mod tests {
             (b"X6D5B02\0", at(crop, 30), None), (b"X6D4B01\0", at(wide, 30), None), (b"X6D5B02\0", at(wide, 60), None),
             (b"X6D5B02\0", at(small, 30), None), (b"X6D5B02\0", Format::paired(30), None), (b"L1024___", at(crop, 30), None),
             (b"X6S8B02\0", at(wide, 30), None), (b"X6D5B03\0", at(wide, 30), None),
+            // The 10-bit frame of 3840: its signature at 60 fps alone, and none of the 14-bit frame's of that size.
+            (b"X6D5B02\0", at(narrow, 60), Some(Profile::Frame10)), (b"X6D5B02\0", at(narrow, 50), None), (b"X6D5B02\0", at(narrow, 30), None),
+            (b"X6QBLK0B", at(narrow, 60), None), (b"X6D4B01\0", at(narrow, 60), None), (b"X6D5B02\0", Format::paired(60), None),
         ] {
             assert_eq!(Profile::from_signature(signature, format), want, "{:?} in {format:?}", std::str::from_utf8(signature));
         }
@@ -4266,6 +4320,56 @@ mod tests {
         // A frame size this module does not know is named.
         std::fs::write(dir.join(CLIP_FILE), r#"{"layout":"paired-bayer-v1","fps_setting":30,"size":[4000,4000]}"#).unwrap();
         assert!(read_take(&dir).unwrap_err().to_string().contains("4000"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A paired frame of 3840×3840 is one of two: the take's stated depth
+    /// says which. Each layout takes its own records and not the other's.
+    #[test]
+    fn a_frame_of_3840_is_told_by_its_depth() {
+        let narrow = frame_of(3840);
+        let ten = Layout::PairedOf(narrow);
+        assert_eq!((narrow.bits, narrow.coded, ten.tiles_per_eye(), ten.tile_rows(), ten.bits()), (10, 3840, 16, 240, 10));
+        assert_eq!((Layout::Paired.tiles_per_eye(), Layout::Paired.tile_rows(), Layout::Paired.bits()), (24, 160, 14));
+        let dir = temp_dir("frame3840");
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = |more: &str| {
+            std::fs::write(dir.join(CLIP_FILE), format!(r#"{{"layout":"paired-bayer-v1","fps_setting":60,"size":[3840,3840]{more}}}"#)).unwrap();
+            take_layout(&dir)
+        };
+        assert_eq!(clip(""), Some(Layout::Paired));
+        assert_eq!(clip(r#","sensor_bits":10"#), Some(ten));
+        assert_eq!(clip(r#","sensor_bits":10,"black_level":64,"white_level":1023,"codec":"X6D5B02","encoded_bayer_size":[3840,3840]"#), Some(ten));
+        assert_eq!(clip(r#","sensor_bits":14"#), Some(Layout::Paired));
+        assert_eq!(clip(r#","sensor_bits":12"#), Some(Layout::Paired));
+        // The depth is asked of this size alone: a frame of another size is its own whatever depth is stated.
+        std::fs::write(dir.join(CLIP_FILE), r#"{"layout":"paired-bayer-v1","fps_setting":60,"size":[3968,3968]}"#).unwrap();
+        assert_eq!(take_layout(&dir), Some(Layout::PairedOf(frame_of(3968))));
+
+        // A take of each, and each one's record in the other.
+        let (stored, record) = frame_record(Profile::Frame10, narrow, 520, [8_000_000, 8_001_406]);
+        write_frame_take(&dir, narrow, 60, (64, 1023), (520, 520), &[record.clone()]);
+        let take = read_take(&dir).unwrap().unwrap();
+        assert_eq!((take.layout, take.width, take.height, take.black_level, take.white_level, take.sample_max()), (ten, 3840, 3840, 64, 1023, 1023));
+        let pairs = scan_pairs(&take, |_, _| true).unwrap().unwrap();
+        assert_eq!((pairs.len(), pairs[0].request, pairs[0].profile, pairs[0].exposure_ns), (1, 520, Profile::Frame10, [8_000_000, 8_001_406]));
+        let (mut scratch, mut out) = (Vec::new(), vec![0u16; ten.samples()]);
+        decode_pair(&mut File::open(take.capture_path()).unwrap(), &pairs[0], take.format(), Channels::Both, &mut scratch, &mut out, 0).unwrap();
+        assert!(out == stored && stored.iter().all(|v| *v <= 1023));
+        let samples = test_samples(3);
+        let classic = encode_record(Profile::Raised60, 521, [9_000_000, 9_000_029], &samples);
+        assert!(decode_record(&classic, take.format(), Channels::Both, &mut out, 0).is_err(), "a 14-bit record in a take of the 10-bit frame");
+        assert!(decode_record(&record, Format::paired(60), Channels::Both, &mut out, 0).is_err(), "a 10-bit record in a take of the 14-bit frame");
+        // The same capture under a clip that states no depth is a take of the 14-bit frame, whose records these are not.
+        std::fs::write(dir.join(CLIP_FILE), r#"{"layout":"paired-bayer-v1","fps_setting":60,"size":[3840,3840]}"#).unwrap();
+        let other = read_take(&dir).unwrap().unwrap();
+        assert_eq!(other.layout, Layout::Paired);
+        assert!(scan_pairs(&other, |_, _| true).unwrap_err().to_string().contains("signature"));
+        // The 10-bit frame at another frame rate setting, or coded on another canvas, is refused.
+        write_frame_take(&dir, narrow, 30, (64, 1023), (520, 520), &[record.clone()]);
+        assert!(read_take(&dir).unwrap_err().to_string().contains("frame rate"));
+        write_frame_take(&dir, PairedFrame { coded: 3968, ..narrow }, 60, (64, 1023), (520, 520), &[record]);
+        assert!(read_take(&dir).unwrap_err().to_string().contains("coded"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4334,8 +4438,21 @@ mod tests {
         let window = || eye([0, 2112, 8191, 6079], 1, [1640, 0, 4912, 3968], [4912, 3968], 4041.6666551074995, "16033292", Some([472, 0, 3968, 3968]));
         let take = take_of(Layout::PairedOf(frame_of(3968)));
         let w = placed(&take, window(), Some(window())).unwrap();
-        assert_eq!((w[0].origin, w[0].scale, w[0].rows_read), ((2112.0, 2112.0), (1.0, 1.0), 3968.0));
-        assert!(close(w[0].first_to_last_row_ns(), 16_033_292.0));
+        assert_eq!((w[0].origin, w[0].scale, w[0].rows_read, w[0].rows_before), ((2112.0, 2112.0), (1.0, 1.0), 3968.0, 0.0));
+        assert!(close(w[0].first_to_last_row_ns(), 16_033_292.0) && w[0].first_row_ns() == 0.0);
+        // 3840×3840 of 10 bits: a window in the middle of that output, 64 rows down. Its rows span
+        // less than the output's, whose span the record states, and its first row starts 64 line
+        // periods after the output's first, the row a stamp is of.
+        let middle = || eye([0, 2112, 8191, 6079], 1, [1640, 0, 4912, 3968], [4912, 3968], 4041.6666551074995, "16033292", Some([536, 64, 3840, 3840]));
+        let narrow = take_of(Layout::PairedOf(frame_of(3840)));
+        let w = placed(&narrow, middle(), Some(middle())).unwrap();
+        assert_eq!((w[0].origin, w[0].scale, w[0].rows_read, w[0].rows_before, w[0]), ((2176.0, 2176.0), (1.0, 1.0), 3840.0, 64.0, w[1]));
+        assert!((w[0].first_to_last_row_ns() - 15_515_958.0).abs() < 1.0 && (w[0].first_row_ns() - 258_667.0).abs() < 1.0, "{:?}", w[0]);
+        let r = read_sensor_readout(&narrow).unwrap();
+        assert!(close(r[0].first_to_last_row_ns, w[0].first_to_last_row_ns()) && close(r[1].first_row_ns, w[0].first_row_ns()));
+        assert_eq!((w[0].origin.0 + 1920.0, w[0].origin.1 + 1920.0), (4096.0, 4096.0), "the middle of the sensor");
+        // A window of another size places no frame of this one.
+        assert!(placed(&take_of(Layout::PairedOf(frame_of(3968))), middle(), Some(middle())).is_none());
         // A record of another frame places nothing, and one eye missing of a pair neither.
         assert!(placed(&take, crop(), Some(crop())).is_none());
         assert!(placed(&take, window(), None).is_none());
@@ -4360,20 +4477,24 @@ mod tests {
         let unscaled = scaled_eye([156, 28, 7880, 7880], 6000, 21).replace(r#""0x401":2"#, r#""0x401":0"#);
         let w = placed(&take, unscaled.clone(), Some(unscaled)).unwrap();
         assert!(close(w[0].scale.1, 6000.0 / 7880.0) && close(w[0].origin.1, 156.0), "{:?}", w[0]);
-        // The middle of the sensor at its own pixels: 5760×5760, 6000×6000, and 4608×3968.
+        // The middle of the sensor at its own pixels: 5760×5760, 6000×6000, 4608×3968, 5504×5504 and 5120×5120.
         let native = |roi: [u32; 4], kept: [u32; 4], line: f64, span: &str| eye(roi, 1, kept, [kept[2], kept[3]], line, span, Some([0, 0, kept[2], kept[3]]));
         for (frame, roi, kept, line, span, origin) in [
             (EYE_FRAMES[0], [0, 1216, 8191, 6975], [1216, 0, 5760, 5760], 4333.333329, 24_955_666.641711, (1216.0, 1216.0)),
             (EYE_FRAMES[1], [0, 1088, 8191, 7103], [1096, 8, 6000, 6000], 4333.333329, 25_995_666.640671, (1096.0, 1096.0)),
             (EYE_FRAMES[2], [0, 2112, 8191, 6079], [1792, 0, 4608, 3968], 4041.6666551074995, 16_033_291.620811451, (1792.0, 2112.0)),
+            (EYE_FRAMES[3], [0, 1344, 8191, 6847], [1344, 0, 5504, 5504], 4333.333329, 23_846_333.309487, (1344.0, 1344.0)),
+            (EYE_FRAMES[4], [0, 1536, 8191, 6655], [1536, 0, 5120, 5120], 4333.333329, 22_182_333.311151, (1536.0, 1536.0)),
         ] {
             let take = take_of(Layout::EyeRecords(frame));
             let record = || native(roi, kept, line, &format!("{span}"));
             let w = placed(&take, record(), Some(record())).unwrap();
-            assert_eq!((w[0].origin, w[0].scale, w[0].rows_read, w[0]), (origin, (1.0, 1.0), frame.height as f64, w[1]), "{frame:?}");
+            assert_eq!((w[0].origin, w[0].scale, w[0].rows_read, w[0].rows_before, w[0]), (origin, (1.0, 1.0), frame.height as f64, 0.0, w[1]), "{frame:?}");
             assert!((w[0].first_to_last_row_ns() - span).abs() < 1.0, "{frame:?}");
             let r = read_sensor_readout(&take).unwrap();
-            assert!(close(r[0].first_to_last_row_ns, w[0].first_to_last_row_ns()));
+            assert!(close(r[0].first_to_last_row_ns, w[0].first_to_last_row_ns()) && r[0].first_row_ns == 0.0);
+            // Each is the middle of the sensor's 8192 columns and rows.
+            assert_eq!((origin.0 + frame.width as f64 / 2.0, origin.1 + frame.height as f64 / 2.0), (4096.0, 4096.0), "{frame:?}");
         }
         // The wide frame's record does not place the square one.
         assert!(placed(&take_of(Layout::EyeRecords(EYE_FRAMES[0])), native([0, 2112, 8191, 6079], [1792, 0, 4608, 3968], 4041.6666551074995, "16033292"), None).is_none());
@@ -4407,17 +4528,23 @@ mod tests {
     /// frame rate; the values stored to within one code value.
     #[test]
     fn a_record_for_one_eye_has_its_signature_and_levels() {
-        let [square, larger, wide] = EYE_FRAMES;
-        assert_eq!((square.stripes(), larger.stripes(), wide.stripes()), (180, 188, 124));
+        let [square, larger, wide, mid, small] = EYE_FRAMES;
+        assert_eq!((square.stripes(), larger.stripes(), wide.stripes(), mid.stripes(), small.stripes()), (180, 188, 124, 172, 160));
+        assert_eq!(((mid.width, mid.height, mid.coded), (small.width, small.height, small.coded)), ((5504, 5504, 5504), (5120, 5120, 5120)));
         for (signature, format, want) in [
             (b"X6F5O02\0", eyes_at(square, 30), Some(Profile::EyeScaled)), (b"X6C5O02\0", eyes_at(square, 30), Some(Profile::EyeNative)),
             (b"X6F6Q02\0", eyes_at(larger, 30), Some(Profile::EyeScaledNear)), (b"X6C6Q02\0", eyes_at(larger, 30), Some(Profile::EyeNativeNear)),
             (b"X6C9Q02\0", eyes_at(wide, 60), Some(Profile::EyeWideNear)),
-            (b"X6F5Q02\0", eyes_at(square, 30), Some(Profile::EyeScaled5760Near)), (b"X6C5Q02\0", eyes_at(square, 30), Some(Profile::EyeNative5760Near)),
+            (b"X6F5Q02\0", eyes_at(square, 30), Some(Profile::EyeScaled5760Near)), (b"X6C5Q02\0", eyes_at(square, 30), Some(Profile::EyeNative5kNear)),
             (b"X6F5Q02\0", eyes_at(larger, 30), None), (b"X6C5Q02\0", eyes_at(square, 60), None), (b"X6C5Q02\0", eyes_at(wide, 60), None),
             (b"X6F5O02\0", eyes_at(larger, 30), None), (b"X6F6Q02\0", eyes_at(square, 30), None), (b"X6C9Q02\0", eyes_at(wide, 30), None),
             (b"X6C9Q02\0", eyes_at(square, 60), None), (b"X6F5O02\0", eyes_at(square, 60), None), (b"X6F5O03\0", eyes_at(square, 30), None),
             (b"X6F5O02\0", Format::paired(30), None), (b"X6D5B02\0", eyes_at(square, 30), None), (b"L1024___", eyes_at(square, 30), None),
+            // One signature for the three square frames of the middle of the sensor; none of the others' is theirs.
+            (b"X6C5Q02\0", eyes_at(mid, 30), Some(Profile::EyeNative5kNear)), (b"X6C5Q02\0", eyes_at(small, 30), Some(Profile::EyeNative5kNear)),
+            (b"X6C5Q02\0", eyes_at(mid, 60), None), (b"X6C5Q02\0", eyes_at(small, 50), None), (b"X6C5Q02\0", eyes_at(larger, 30), None),
+            (b"X6C5O02\0", eyes_at(mid, 30), None), (b"X6C5O02\0", eyes_at(small, 30), None), (b"X6C6Q02\0", eyes_at(mid, 30), None),
+            (b"X6F5Q02\0", eyes_at(mid, 30), None), (b"X6F5Q02\0", eyes_at(small, 30), None), (b"X6F5O02\0", eyes_at(small, 30), None),
         ] {
             assert_eq!(Profile::from_signature(signature, format), want, "{:?} in {format:?}", std::str::from_utf8(signature));
         }
@@ -4426,6 +4553,11 @@ mod tests {
         assert_eq!((layout.tiles_per_eye(), layout.tile_rows(), layout.tile_samples(), layout.eye_samples()), (188, 32, 6016 * 32, 36_000_000));
         let layout = Layout::EyeRecords(wide);
         assert_eq!((layout.width(), layout.height(), layout.coded_width(), layout.samples()), (4608, 3968, 4608, 2 * 4608 * 3968));
+        for frame in [mid, small] {
+            let layout = Layout::EyeRecords(frame);
+            assert_eq!((layout.width(), layout.coded_width(), layout.tiles_per_eye() * layout.tile_rows(), layout.bits()), (frame.width as usize, frame.width as usize, frame.height as usize, 10));
+            assert!(Profile::EyeNative5kNear.layout_is(layout) && !Profile::EyeNative.layout_is(layout) && !Profile::EyeNativeNear.layout_is(layout));
+        }
         // Every value kept: a symbol is the sample.
         let exact = Profile::EyeScaled.levels();
         assert!(exact.len() == 1024 && exact.iter().enumerate().all(|(i, v)| *v as usize == i) && Profile::EyeNative.levels() == exact);
@@ -4435,7 +4567,7 @@ mod tests {
         assert_eq!((near.len(), near[84], near[85], near[86], near[489], near[490], near[617]), (618, 84, 86, 88, 894, 896, 1023));
         assert!(Profile::EyeNativeNear.levels() == near && Profile::EyeWideNear.levels() == near);
         // The 5760 frames stored the same way: the same levels, and what a header of theirs states.
-        for (profile, exact) in [(Profile::EyeScaled5760Near, Profile::EyeScaled), (Profile::EyeNative5760Near, Profile::EyeNative)] {
+        for (profile, exact) in [(Profile::EyeScaled5760Near, Profile::EyeScaled), (Profile::EyeNative5kNear, Profile::EyeNative)] {
             assert!(profile.levels() == near && !profile.is_exact() && !profile.plain() && profile.split());
             assert_eq!(profile.eye_record().map(|(mode, quantiser)| (Some(mode), quantiser)), Some((exact.eye_record().map(|e| e.0), [2, 84, 896])));
         }
@@ -4447,7 +4579,7 @@ mod tests {
         // The profiles a kept pair list already names keep their places.
         assert_eq!(Profile::ALL[7..9], [Profile::Frame10, Profile::Frame14]);
         assert_eq!(Profile::ALL[9..14], [Profile::EyeScaled, Profile::EyeScaledNear, Profile::EyeNative, Profile::EyeNativeNear, Profile::EyeWideNear]);
-        assert_eq!(Profile::ALL[14..], [Profile::EyeScaled5760Near, Profile::EyeNative5760Near, Profile::Archive]);
+        assert_eq!(Profile::ALL[14..], [Profile::EyeScaled5760Near, Profile::EyeNative5kNear, Profile::Archive]);
     }
 
     /// A take with a record for each eye: the records lie in any order, one
@@ -4460,7 +4592,8 @@ mod tests {
         for (profile, frame, fps) in [
             (Profile::EyeScaled, EYE_FRAMES[0], 30u32), (Profile::EyeScaledNear, EYE_FRAMES[1], 30), (Profile::EyeNative, EYE_FRAMES[0], 30),
             (Profile::EyeNativeNear, EYE_FRAMES[1], 30), (Profile::EyeWideNear, EYE_FRAMES[2], 60),
-            (Profile::EyeScaled5760Near, EYE_FRAMES[0], 30), (Profile::EyeNative5760Near, EYE_FRAMES[0], 30),
+            (Profile::EyeScaled5760Near, EYE_FRAMES[0], 30), (Profile::EyeNative5kNear, EYE_FRAMES[0], 30),
+            (Profile::EyeNative5kNear, EYE_FRAMES[3], 30), (Profile::EyeNative5kNear, EYE_FRAMES[4], 30),
         ] {
             let layout = Layout::EyeRecords(frame);
             let format = Format { layout, fps };
@@ -4476,7 +4609,7 @@ mod tests {
                 .map(|(sequence, &(eye, hardware, stamp, shutter))| eye_record(profile, frame, eye, sequence as u32, hardware, stamp, shutter)).collect();
             let records: Vec<Vec<u8>> = built.iter().map(|b| b.1.clone()).collect();
             let offsets: Vec<u64> = records.iter().scan(0u64, |at, r| { let o = *at; *at += r.len() as u64; Some(o) }).collect();
-            let dir = temp_dir(&format!("eyes{profile:?}"));
+            let dir = temp_dir(&format!("eyes{profile:?}{}", frame.width));
             write_eye_take(&dir, frame, fps, (500, 503), 3, [3, 5], &records);
             assert_eq!(take_layout(&dir), Some(layout));
             let take = read_take(&dir).unwrap().unwrap();
@@ -4608,6 +4741,15 @@ mod tests {
         assert!(decode_record(&pair, eyes_at(EYE_FRAMES[0], 30), Channels::Both, &mut vec![0u16; Layout::EyeRecords(EYE_FRAMES[0]).samples()], 0).is_err());
         let (_, paired) = frame_record(Profile::Frame10, frame_of(3968), 12, [10, 20]);
         assert!(decode_record(&paired, format, Channels::Both, &mut out, 0).is_err());
+        // One signature, three frames: a record is its take's frame by its header's size, and no other's.
+        let (mid, small) = (EYE_FRAMES[3], EYE_FRAMES[4]);
+        let of_small = [eye_record(Profile::EyeNative5kNear, small, 0, 0, 70, 5_000_000, 3_000_000).1, eye_record(Profile::EyeNative5kNear, small, 1, 1, 90, 5_020_000, 3_000_000).1].concat();
+        let mut frame_out = vec![0u16; Layout::EyeRecords(small).samples()];
+        assert!(decode_record(&of_small, eyes_at(small, 30), Channels::Both, &mut frame_out, 0).is_ok());
+        for other in [mid, EYE_FRAMES[0]] {
+            let e = decode_record(&of_small, eyes_at(other, 30), Channels::Both, &mut vec![0u16; Layout::EyeRecords(other).samples()], 0).unwrap_err();
+            assert!(e.to_string().contains("invalid header"), "{other:?}: {e}");
+        }
 
         // A take: two kinds of record in one capture, a record out of its place, a stamp of zero, a capture cut short.
         let dir = temp_dir("eye-checks");
@@ -4630,6 +4772,12 @@ mod tests {
         assert!(take_dir(&dir).is_some() && read_take(&dir).unwrap_err().to_string().contains("5000"));
         clip(r#","size":[4608,3968]"#, 30, "");
         assert!(read_take(&dir).unwrap_err().to_string().contains("frame rate"));
+        clip(r#","size":[5504,5504]"#, 60, "");
+        assert!(read_take(&dir).unwrap_err().to_string().contains("frame rate"));
+        clip(r#","size":[5120,5120]"#, 30, r#","sensor_bits":14"#);
+        assert!(read_take(&dir).unwrap_err().to_string().contains("depth"));
+        clip(r#","size":[5504,5120]"#, 30, "");
+        assert!(read_take(&dir).unwrap_err().to_string().contains("5504"));
         clip(r#","size":[5760,5760]"#, 30, r#","sensor_bits":14"#);
         assert!(read_take(&dir).unwrap_err().to_string().contains("depth"));
         clip("", 30, "");

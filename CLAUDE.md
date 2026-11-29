@@ -5794,6 +5794,71 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       `real_takes_list_as_their_headers_do`, skipped unless
       `VR180_RAW_TAKES` names folders of takes).
     - **Windows: not compiled there.** Nothing in it is gated by platform.
+58. **Three more frames of the middle of the sensor: 5504² and 5120² with
+    a record for each eye, and a 10-bit 3840² (2026-11-29, Mac;
+    UNRELEASED).** Takes of these three were refused: the two square
+    frames as sizes `x6b` did not know, the third as a 3840×3840 take
+    whose records are not that layout's.
+    - **The frames.** Each is the middle of the sensor at its own pixels,
+      the kind of frame `x6b` already read at other sizes, and coded as
+      those are: nothing new is decoded. `EYE_FRAMES` gains 5504×5504 and
+      5120×5120 (30 fps, 172 and 160 stripes, stored to within one code
+      value), `PAIRED_FRAMES` a 10-bit 3840×3840 (60 fps, 16 tiles of 240
+      rows an eye, every value kept).
+    - **One signature, three frames.** The records of 5504² and 5120²
+      carry the signature of the 5760² frame of the middle that is stored
+      to within one code value. `Profile::EyeNative5760Near` is now
+      `EyeNative5kNear` and belongs to the three (`EyeFrame::of_5k`); its
+      place in `Profile::ALL`, by which a kept pair list and an archive
+      copy name it, is what it was. Which of the three a take's records
+      are is the take's (`clip.json` `size`), and `EyeHeader::parse` holds
+      every record's own size against it: a record of one is refused in a
+      take of another.
+    - **Two frames of 3840×3840.** The 10-bit one is the size of the
+      14-bit layout (`Layout::Paired`: the whole view, the sensor's pixels
+      binned two by two). `Layout::of_clip` tells them by `sensor_bits`:
+      10 is `PairedOf` the 10-bit frame, anything else the 14-bit layout
+      (the 77 takes of it on this Mac state no depth). Each takes its own
+      records only: the tiles an eye and the field after them differ in
+      the header, and a signature belongs to one of the two.
+    - **Where a frame lies** comes from the take's sensor record as before
+      (`read_sensor_windows`): the three are centred on the sensor
+      (origins 1344, 1536 and 2176 of 8192). The 3840 frame is a window of
+      a 4912×3968 output, 536 columns in and 64 rows down: the first
+      frame whose window starts below the output's first row, which is
+      the row a stamp is of. Its own first row starts `rows_before` line
+      periods later (`EyeWindow::first_row_ns`, 0.259 ms), and
+      `capture_timing` adds that to the centre row's time. No other frame
+      has rows before it, and the arithmetic for those is what it was.
+    - **Measured.** Seven takes (three of 5120², one of 5504², three of
+      the 10-bit 3840²): each one's own list of its records gives the
+      pairs of a walk of its headers, 10 776 in all. Every frame of three
+      of them decodes (903, 532 and 759 pairs: every stream used to its
+      last byte, every checksum of the square frames). The place on the
+      sensor: each sensor's fixed pattern (a dark sample less its
+      same-colour neighbours, over 150 frames or a whole take) in the
+      middle 2048² of a frame of each of the three lies on that of a 5760²
+      and of a 6000² frame of the middle at lag (0, 0), 10 to 39 σ in
+      both sensors with nothing above 12 σ elsewhere: the windows are
+      where their records say to the pixel, the 64 rows of the 3840 one
+      included. The view a frame holds, edge to edge along the horizon
+      and up and down the middle: 140° (5504²), 131° (5120²), 100°
+      (3840²), against 146° for 5760². Stabilization on the liveliest
+      three seconds of a take of each holds the picture (457, 132 and 445
+      px of frame-to-frame path at 512 px an eye, down to 25, 0 and 129,
+      the last the edge of the narrow frame passing through). An exact
+      archive copy of a stretch of each hands back the take's frame
+      sample for sample, a lossy one at 1 bit a pixel 0.8 to 1.6 values
+      rms off. The camera original DNGs state 10 bits, black 64, white
+      1023 and the take's own white balance.
+    - **Not done.** Enhanced frames stay with the 14-bit 3840×3840 layout.
+      The 0.259 ms is the record's rows and line period, not measured
+      against the gyro. Not seen in the UI.
+    - **Tests.** fisheye 91 (one new: the two frames of 3840×3840 told by
+      their depth, each refusing the other's records; the tests of the
+      paired frames, of the records for one eye and of the sensor record
+      take the three in), pipeline 317 (placement and timing of the
+      three). Windows: not compiled there.
 
 27. **2.5.5 release (2026-11-07, Mac) — PUBLISHED: tag `v2.5.5` @ `90f11b7`
    (`gh release edit v2.5.5 --draft=false --latest`; assets = DMG + mac app
