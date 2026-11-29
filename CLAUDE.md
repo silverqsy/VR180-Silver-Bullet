@@ -5771,18 +5771,22 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
     - **Measured.** On real takes, the list against the walk's result,
       entry for entry (`real_takes_list_as_their_headers_do`): 23 takes
       that have a list of the first two shapes, 66 136 pairs, the same as
-      the pair list kept from each one's walk. The third shape on lists
-      written here from a walk's result for five real captures (3840² at
-      30, 50 and 60 fps, two takes of one lens), the same as a walk; no
-      take recorded with such a list was at hand. Time, a take of 162 GB
+      the pair list kept from each one's walk. The third shape first on
+      lists written here from a walk's result for five real captures
+      (3840² at 30, 50 and 60 fps, two takes of one lens), the same as a
+      walk; then on three takes recorded with such a list (3840² at 60, 50
+      and 30 fps: 942, 680 and 1316 pairs), the same as a walk of each,
+      and half a second of each exported, the log saying where the pairs
+      came from. A take of one lens recorded with such a list was not at
+      hand. Time, a take of 162 GB
       (11 333 records of 6000²) on a network volume of spinning drives,
       idle: 75.8 s walked, 0.06 s from its list the first time and 0.02 s
       after it. Two takes of 197 and 355 GB (17 547 and 30 126 records)
       had been walked in 222 s and 310 s at their import that day, two
       listings at a time: 0.05 s each from their lists.
     - **Not changed.** A take without a list is walked as before, off the
-      window (item 56): the 3840×3840 takes and the takes of one lens at
-      hand have none. The kept list, its file and its rows.
+      window (item 56): the 3840×3840 takes and the takes of one lens
+      recorded until then have none. The kept list, its file and its rows.
     - **Tests.** fisheye 90 (three: each layout and each shape against a
       walk of the same capture; lists that are refused and why; a listing
       that reads eight headers and no more), pipeline 317 (`open` goes by
