@@ -4,11 +4,13 @@
 //! by that folder. This module turns it into the things the rest of the
 //! pipeline asks any clip for:
 //!
-//! - [`open`] — the take's description and its list of pairs. Listing the
-//!   pairs reads one header per pair across the whole capture (about a
-//!   minute for 60 GB on a network volume whose drives seek for each), so
-//!   the result is kept for the session and, when a cache folder is set
-//!   ([`set_cache_dir`]), on disk. [`listings`] says how far each has come.
+//! - [`open`] — the take's description and its list of pairs. A take that
+//!   lists its own records is listed from that ([`x6b::listed_pairs`]: one
+//!   small file and a few headers). Any other is walked: one header per
+//!   pair across the whole capture (about a minute for 60 GB on a network
+//!   volume whose drives seek for each). Either way the result is kept for
+//!   the session and, when a cache folder is set ([`set_cache_dir`]), on
+//!   disk. [`listings`] says how far each walk has come.
 //! - [`probe`] / [`timeline`] — frame size, rate, duration and the time of
 //!   every frame, from the exposure stamps: a pair that was never saved
 //!   leaves its gap in the timeline.
@@ -496,12 +498,18 @@ fn index_form(take: &Take, archive: bool) -> (&'static [u8; 8], usize) {
 
 fn index_file(take: &Take, modified: Option<std::time::SystemTime>) -> Option<PathBuf> {
     let dir = cache_dir_slot().lock().unwrap().clone()?;
+    Some(index_file_in(&dir, take, modified))
+}
+
+/// The kept pair list of `take` in the folder `dir`: named by the take's
+/// folder, the length of its capture and when that was last written.
+fn index_file_in(dir: &Path, take: &Take, modified: Option<std::time::SystemTime>) -> PathBuf {
     let stamp = modified.and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
     let mut h = 0xcbf29ce484222325u64;
     for b in take.dir.to_string_lossy().bytes().chain(take.capture_bytes.to_le_bytes()).chain(stamp.to_le_bytes()) {
         h = (h ^ b as u64).wrapping_mul(0x100000001b3);
     }
-    Some(dir.join(format!("{h:016x}.pairs")))
+    dir.join(format!("{h:016x}.pairs"))
 }
 
 fn load_index(file: &Path, take: &Take) -> Option<Vec<PairEntry>> {
@@ -613,14 +621,24 @@ pub fn open(path: &Path) -> Result<Arc<TakeIndex>> {
             return Ok(Arc::new(TakeIndex::new(take.clone(), whole_frames(&take, pairs))));
         }
         let t0 = std::time::Instant::now();
-        let dir = take.dir.clone();
-        let listing = Listing(dir.clone());
-        let walked = x6b::scan_pairs(&take, |at, size| {
-            listing.at(at as f32 / size.max(1) as f32);
-            stand_still_for_the_first(&dir);
-            true
+        // The take's own list of its records, where it has one that holds; else every header of the capture.
+        let listed = x6b::listed_pairs(&take).unwrap_or_else(|e| {
+            tracing::warn!("raw take {}: its own list of its records is not gone by ({e}): the capture is walked", take.dir.display());
+            None
         });
-        drop(listing);
+        let by_list = listed.is_some();
+        let walked = match listed {
+            Some(pairs) => Ok(Some(pairs)),
+            None => {
+                let dir = take.dir.clone();
+                let listing = Listing(dir.clone());
+                x6b::scan_pairs(&take, |at, size| {
+                    listing.at(at as f32 / size.max(1) as f32);
+                    stand_still_for_the_first(&dir);
+                    true
+                })
+            }
+        };
         match walked {
             Ok(Some(pairs)) => {
                 if let Some((black, white)) = take.stated_levels {
@@ -633,9 +651,10 @@ pub fn open(path: &Path) -> Result<Arc<TakeIndex>> {
                 }
                 let index = TakeIndex::new(take.clone(), whole_frames(&take, pairs));
                 tracing::info!(
-                    "raw take {}: {} {} at {} fps listed in {:.1?} ({} missing, {:.0} MB/s {})",
+                    "raw take {}: {} {} at {} fps listed in {:.1?} from {} ({} missing, {:.0} MB/s {})",
                     take.dir.display(), index.frames(), if take.layout.channels() == 1 { "frames of one lens" } else { "pairs" },
-                    take.fps_setting, t0.elapsed(), index.missing.len(), index.bytes_per_second() / 1e6,
+                    take.fps_setting, t0.elapsed(), if by_list { "the take's own list of its records" } else { "the capture's headers" },
+                    index.missing.len(), index.bytes_per_second() / 1e6,
                     if take.layout.channels() == 1 { "its one eye" } else { "both eyes" });
                 if let Some(frames) = take.seal.eye_frames {
                     let alone = frames.map(|n| n.saturating_sub(take.seal.pairs));
@@ -1932,6 +1951,131 @@ mod tests {
         stand_still_for_the_first(&other);
     }
 
+    /// A pair's record that is its header and nothing else (3840×3840 at
+    /// 60 fps, every tile a block of zeros): what a listing reads of one.
+    fn bare_pair(request: u32, exposure_ns: [u64; 2]) -> Vec<u8> {
+        let mut out = vec![0u8; 49 * x6b::BLOCK as usize];
+        out[..8].copy_from_slice(x6b::Profile::Raised60.signature());
+        for (o, v) in [(8, x6b::BLOCK as u32), (12, request), (16, 3840), (20, 3840), (24, 24), (28, 13472)] {
+            out[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out[32..40].copy_from_slice(&exposure_ns[0].to_le_bytes());
+        out[40..48].copy_from_slice(&exposure_ns[1].to_le_bytes());
+        for i in 0..48 {
+            out[48 + 4 * i..52 + 4 * i].copy_from_slice(&100u32.to_le_bytes());
+        }
+        out
+    }
+
+    /// A take that lists its own records is opened from that list, its
+    /// capture not walked; one whose list is not the capture's is walked.
+    #[test]
+    fn a_take_that_lists_its_records_opens_without_a_walk() {
+        let root = std::env::temp_dir().join(format!("vr180-take-listed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let record = 49 * x6b::BLOCK;
+        let stamps = |i: u64| [5_000_000 + i * 16_683_333, 5_000_700 + i * 16_683_333];
+        // Twelve pairs, requests 40 to 51 as they lie; `damaged`: a record whose header is zeros.
+        let write = |name: &str, list: Option<String>, damaged: Option<u64>| -> PathBuf {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut capture: Vec<u8> = (0..12u64).flat_map(|i| bare_pair(40 + i as u32, stamps(i))).collect();
+            if let Some(i) = damaged {
+                capture[(i * record) as usize..][..x6b::BLOCK as usize].fill(0);
+            }
+            std::fs::write(dir.join(x6b::CAPTURE_FILE), &capture).unwrap();
+            std::fs::write(dir.join(x6b::CLIP_FILE), r#"{"layout":"paired-bayer-v1","fps_setting":60,"size":[3840,3840]}"#).unwrap();
+            std::fs::write(dir.join(x6b::SEAL_FILE), format!(r#"{{"fps_setting":60,"request_window":[40,51],"received_pairs":12,"pairs":12,"bytes":{}}}"#, capture.len())).unwrap();
+            if let Some(list) = list {
+                std::fs::write(dir.join(x6b::RECORD_LIST_FILE), list).unwrap();
+            }
+            dir
+        };
+        let list = |hole: u64| -> String {
+            let rows: String = (0..12u64).map(|i| format!("{},{},{record},3,{},{},,\n", 40 + i, i * record + if i == 5 { hole } else { 0 }, stamps(i)[0], stamps(i)[1])).collect();
+            format!("request,file_offset,record_bytes,eye_mask,cam0_exposure_start_ns,cam1_exposure_start_ns,cam0_hardware_frame,cam1_hardware_frame\n{rows}")
+        };
+        // A header no listing from the list reads is no record: the list is gone by, a walk is not.
+        let listed = open(&write("listed", Some(list(0)), Some(2))).unwrap();
+        assert_eq!((listed.frames(), listed.pairs[2].request, listed.pairs[2].offset, listed.pairs[2].profile), (12, 42, 2 * record, x6b::Profile::Raised60));
+        assert!(listed.missing.is_empty() && (listed.pts_s(11) - 11.0 * 0.016683333).abs() < 1e-6);
+        assert!(open(&write("walked", None, Some(2))).is_err());
+        // A list that is not the capture's (a record where none starts): the capture is walked.
+        let walked = open(&write("mislisted", Some(list(x6b::BLOCK)), None)).unwrap();
+        assert_eq!(walked.pairs, listed.pairs);
+        assert!(listings().iter().all(|(of, _)| !of.starts_with(&root)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Real takes that list their own records: the list gives the pairs
+    /// the capture's headers give, entry for entry. Skipped unless
+    /// `VR180_RAW_TAKES` names folders (takes, or folders of takes; several
+    /// as a search path has them). Where `VR180_RAW_TAKES_KEPT` names a
+    /// folder of pair lists kept by an earlier session, a take's kept list
+    /// stands for the walk it was made by.
+    #[test]
+    fn real_takes_list_as_their_headers_do() {
+        let Some(named) = std::env::var_os("VR180_RAW_TAKES") else { return };
+        let kept = std::env::var_os("VR180_RAW_TAKES_KEPT").map(PathBuf::from);
+        let mut takes: Vec<PathBuf> = Vec::new();
+        for folder in std::env::split_paths(&named) {
+            if is_take(&folder) {
+                takes.push(folder);
+                continue;
+            }
+            let mut inside: Vec<PathBuf> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_dir() && is_take(p)).collect();
+            inside.sort();
+            takes.append(&mut inside);
+        }
+        let (mut listed_takes, mut records) = (0, 0);
+        for dir in takes {
+            let take = match describe(&dir) {
+                Ok(take) => take,
+                Err(e) => {
+                    println!("{}: not opened ({e})", dir.display());
+                    continue;
+                }
+            };
+            let t0 = std::time::Instant::now();
+            let listed = match x6b::listed_pairs(&take) {
+                Ok(Some(listed)) => listed,
+                Ok(None) => {
+                    println!("{}: no list of its records", dir.display());
+                    continue;
+                }
+                // A list is refused for what a walk is refused for too (records this build does not read).
+                Err(e) => {
+                    let walk = x6b::scan_pairs(&take, |_, _| true);
+                    assert!(walk.is_err(), "{}: its list is not gone by ({e}) and its capture walks", dir.display());
+                    println!("{}: neither its list nor its capture is read ({e})", dir.display());
+                    continue;
+                }
+            };
+            let took = t0.elapsed();
+            let modified = std::fs::metadata(take.capture_path()).ok().and_then(|m| m.modified().ok());
+            let (headers, by) = match kept.as_deref().and_then(|k| load_index(&index_file_in(k, &take, modified), &take)) {
+                Some(pairs) => (pairs, "the kept list of a walk".to_owned()),
+                None => {
+                    let t0 = std::time::Instant::now();
+                    let walked = x6b::scan_pairs(&take, |_, _| true).unwrap().unwrap();
+                    (walked, format!("a walk of {:.2?}", t0.elapsed()))
+                }
+            };
+            assert_eq!(listed.len(), headers.len(), "{}", dir.display());
+            for (a, b) in listed.iter().zip(&headers) {
+                assert_eq!(a, b, "{}", dir.display());
+            }
+            // Opened, the take has those pairs (less a last record of one lens that the camera did not finish).
+            let opened = open(&dir).unwrap();
+            assert!(listed.starts_with(&opened.pairs) && listed.len() - opened.pairs.len() <= 1, "{}", dir.display());
+            println!("{}: {:?} at {} fps, {} pairs of {:?} from its list in {took:.2?}, the same as {by} ({:.1} GB)",
+                dir.display(), take.layout, take.fps_setting, listed.len(), listed[0].profile, take.capture_bytes as f64 / 1e9);
+            listed_takes += 1;
+            records += listed.len();
+        }
+        println!("{listed_takes} takes list their own records, {records} pairs in all");
+    }
+
     const SAMPLES: &str = "/Volumes/Database/x6/1115 raw video";
 
     #[test]
@@ -1943,7 +2087,7 @@ mod tests {
             stated_levels: None, white_balance_file: None,
             layout: Layout::Paired, cfa: x6b::CFA, black_level: x6b::BLACK_LEVEL, white_level: x6b::WHITE_LEVEL,
             dir: dir.clone(), fps_setting: 60, width: 3840, height: 3840, clock_start: None,
-            audio_file: None, audio_timing: None, sensor_metadata: None, exposure_file: None,
+            audio_file: None, audio_timing: None, sensor_metadata: None, exposure_file: None, record_list: None, frame_list: None,
             seal: x6b::Seal { fps_setting: 60, request_window: (10, 13), received_pairs: 3, pairs: 3, bytes: 3 * 8192, eye_frames: None, eye_gaps: None },
             capture_bytes: 3 * 8192,
         };
@@ -2041,7 +2185,7 @@ mod tests {
             stated_levels: None, white_balance_file: None,
             layout: Layout::Paired, cfa: x6b::CFA, black_level: x6b::BLACK_LEVEL, white_level: x6b::WHITE_LEVEL,
             dir: dir.clone(), fps_setting: 30, width: 3840, height: 3840, clock_start: None,
-            audio_file: None, audio_timing: None, sensor_metadata: None, exposure_file: None,
+            audio_file: None, audio_timing: None, sensor_metadata: None, exposure_file: None, record_list: None, frame_list: None,
             seal: x6b::Seal { fps_setting: 30, request_window: (1, 1), received_pairs: 1, pairs: 1, bytes: 8192, eye_frames: None, eye_gaps: None },
             capture_bytes: 8192,
         };
@@ -2074,7 +2218,7 @@ mod tests {
             layout: Layout::Paired, cfa: x6b::CFA, black_level: x6b::BLACK_LEVEL, white_level: x6b::WHITE_LEVEL,
             dir: dir.clone(), fps_setting: 50, width: 3840, height: 3840,
             clock_start: Some(x6b::ClockAnchor { counter_ticks: 0, counter_hz: hz, ..Default::default() }),
-            audio_file: None, audio_timing: None, sensor_metadata: Some("sensor-metadata.json".into()), exposure_file: None,
+            audio_file: None, audio_timing: None, sensor_metadata: Some("sensor-metadata.json".into()), exposure_file: None, record_list: None, frame_list: None,
             seal: x6b::Seal { fps_setting: 50, request_window: (10, 13), received_pairs: 4, pairs: 4, bytes: 4 * 8192, eye_frames: None, eye_gaps: None },
             capture_bytes: 4 * 8192,
         };
@@ -2328,7 +2472,7 @@ mod tests {
             stated_levels: None, white_balance_file: None,
             layout: Layout::Single { channel }, cfa: x6b::CFA, black_level: 64, white_level: 1023,
             dir: dir.clone(), fps_setting: 30, width: 7680, height: 7680, clock_start: None,
-            audio_file: None, audio_timing: None, sensor_metadata: Some("sensor-metadata.json".into()), exposure_file: None,
+            audio_file: None, audio_timing: None, sensor_metadata: Some("sensor-metadata.json".into()), exposure_file: None, record_list: None, frame_list: None,
             seal: x6b::Seal { fps_setting: 30, request_window: (900, 900), received_pairs: 1, pairs: 1, bytes: 8192, eye_frames: None, eye_gaps: None },
             capture_bytes: 8192,
         };
@@ -2379,7 +2523,7 @@ mod tests {
             stated_levels: None, white_balance_file: None,
             layout, cfa: x6b::CFA, black_level: 64, white_level: 1023,
             dir: dir.clone(), fps_setting: 30, width: side, height: side, clock_start: None,
-            audio_file: None, audio_timing: None, sensor_metadata: record.map(str::to_owned), exposure_file: None,
+            audio_file: None, audio_timing: None, sensor_metadata: record.map(str::to_owned), exposure_file: None, record_list: None, frame_list: None,
             seal: x6b::Seal { fps_setting: 30, request_window: (1, 1), received_pairs: 1, pairs: 1, bytes: 8192, eye_frames: None, eye_gaps: None },
             capture_bytes: 8192,
         };
@@ -2524,7 +2668,7 @@ mod tests {
             stated_levels: None, white_balance_file: None,
             layout: Layout::EyeRecords(frame), cfa: x6b::CFA, black_level: 64, white_level: 1023,
             dir: dir.to_path_buf(), fps_setting: 60, width: frame.width as u32, height: frame.height as u32, clock_start: None,
-            audio_file: None, audio_timing: None, sensor_metadata: None, exposure_file: None,
+            audio_file: None, audio_timing: None, sensor_metadata: None, exposure_file: None, record_list: None, frame_list: None,
             seal: x6b::Seal { fps_setting: 60, request_window: (500, 503), received_pairs: pairs, pairs, bytes: capture_bytes, eye_frames: Some([pairs, pairs + 2]), eye_gaps: Some([1, 0]) },
             capture_bytes,
         }

@@ -220,6 +220,16 @@ picture, the order of the eyes and the stabilization were right with the
   indexed**), and the preview says the same of a take that is clicked
   before its index is there; the clicked take is not held up by the ones
   ahead of it.
+- **Insta360 X6 raw takes that list their own records.** Some takes have,
+  beside the capture, a list of where each of their records lies. Such a
+  take's frame index is made from that list, and the capture is not read
+  from end to end for it: a take of 162 GB on a network drive, 76 s frame
+  by frame, has its index in under a tenth of a second, and the index is
+  the same, entry for entry. The list is not taken on trust: its records
+  have to make up the whole capture and come to the frames the camera
+  closed the take with, and a few records are read to see that they are
+  what the list says. A take without such a list, or with one that does
+  not agree with its capture, is read frame by frame as before.
 
 ## 2.6.0 — 2026-11-24
 

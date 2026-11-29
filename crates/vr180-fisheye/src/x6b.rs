@@ -153,6 +153,31 @@
 //! number, which is what `seal.json`'s `request_window` and the first
 //! column of `exposure.csv` count in.
 //!
+//! ## A take's list of its records
+//!
+//! A take may say where its records lie, so that they need not be looked
+//! for across the capture: a comma-separated list beside it, a row of
+//! column names and then a row a record (the file `clip.json` names as
+//! `frame_index` or as `frames_file`, else `frame-index.csv` or
+//! `frames.csv`). A column goes by its name:
+//!
+//! - `file_offset` and `record_bytes`: where the record's header starts in
+//!   the capture, and the record's length with its header and padding.
+//! - Of a record that holds a pair, or the frame of a take of one lens:
+//!   `request`, the number its header carries, and
+//!   `cam0_exposure_start_ns` / `cam1_exposure_start_ns`, its stamps (a
+//!   take of one lens fills its sensor's column and leaves the other
+//!   empty). `eye_mask`, where the list has it, is 3 for a pair and 1 or 2
+//!   for the first or the second sensor alone. A list without the stamps
+//!   goes with another of the take's that has them, by `request`.
+//! - Of a record that holds one eye's frame: `eye`, `hardware_frame`,
+//!   `exposure_start_ns` and `exposure_duration_ns`, as its header has
+//!   them. (The `request` of such a list is one above the header's.)
+//!
+//! The rows come in no order to rely on, and none says what kind of record
+//! it is of: the signature is in the capture alone. [`listed_pairs`] makes
+//! the take's pairs from such a list and says what it holds it against.
+//!
 //! ## An archive copy
 //!
 //! The app can write a take again as a smaller one: the same folder, the
@@ -256,6 +281,10 @@ pub const WHITE_BALANCE_FILE: &str = "white-balance.json";
 /// The index of a folder that holds a take's frames as DNG files (one line
 /// per pair) in place of the capture.
 pub const FRAMES_FILE: &str = "frames.jsonl";
+/// A take's list of its records where `clip.json` names none, and its list
+/// of its frames where it names none: see [`listed_pairs`].
+pub const RECORD_LIST_FILE: &str = "frame-index.csv";
+pub const FRAME_LIST_FILE: &str = "frames.csv";
 
 /// A frame both sensors may record besides 3840×3840.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -793,6 +822,12 @@ pub struct Take {
     /// began (`clip.json` → `white_balance_file`); a take that does not
     /// name one may still have [`WHITE_BALANCE_FILE`] beside the capture.
     pub white_balance_file: Option<String>,
+    /// The take's list of its records (`clip.json` → `frame_index`) and its
+    /// list of its frames (`clip.json` → `frames_file`); a take that names
+    /// neither may still have [`RECORD_LIST_FILE`] or [`FRAME_LIST_FILE`]
+    /// beside the capture.
+    pub record_list: Option<String>,
+    pub frame_list: Option<String>,
     pub seal: Seal,
     pub capture_bytes: u64,
 }
@@ -995,6 +1030,8 @@ pub fn read_take(dir: &Path) -> Result<std::result::Result<Take, TakeProblem>> {
         sensor_metadata: text("sensor_metadata"),
         exposure_file: text("exposure_file"),
         white_balance_file: text("white_balance_file"),
+        record_list: text("frame_index"),
+        frame_list: text("frames_file"),
         seal: Seal {
             fps_setting, request_window: (lo as u32, hi as u32), received_pairs: received, pairs, bytes,
             eye_frames, eye_gaps: per_eye("eye_hardware_gaps").filter(|_| eye_frames.is_some()),
@@ -1346,13 +1383,22 @@ fn scan_eye_records(take: &Take, mut progress: impl FnMut(u64, u64) -> bool) -> 
         eyes[h.eye].push(EyeRecord { hardware: h.hardware, exposure_ns: h.exposure_ns, shutter_ns: h.shutter_ns, offset: at, len: h.len });
         at += h.len;
     }
+    let Some(profile) = profile else {
+        return Err(err("the capture holds no records"));
+    };
+    let pairs = pairs_of_eyes(take, eyes, profile)?;
+    progress(size, size);
+    Ok(Some(pairs))
+}
+
+/// The pairs of a take's two sensors' frames ([`pair_eye_records`]), held
+/// against the camera's closing record: each sensor's frame count where it
+/// states them, the number of pairs, and the pairs inside its window.
+fn pairs_of_eyes(take: &Take, eyes: [Vec<EyeRecord>; 2], profile: Profile) -> Result<Vec<PairEntry>> {
     let held = [eyes[0].len() as u64, eyes[1].len() as u64];
     if take.seal.eye_frames.is_some_and(|stated| stated != held) {
         return Err(err(format!("the capture holds {} and {} frames of its two sensors, the camera closed it with {:?}", held[0], held[1], take.seal.eye_frames.unwrap_or_default())));
     }
-    let Some(profile) = profile else {
-        return Err(err("the capture holds no records"));
-    };
     let pairs = pair_eye_records(eyes, profile)?;
     if pairs.len() as u64 != take.seal.pairs {
         return Err(err(format!("the capture holds {} pairs, the camera closed it with {}", pairs.len(), take.seal.pairs)));
@@ -1361,8 +1407,7 @@ fn scan_eye_records(take: &Take, mut progress: impl FnMut(u64, u64) -> bool) -> 
     if let Some(p) = pairs.iter().find(|p| p.request < lo || p.request > hi) {
         return Err(err(format!("frame {} at byte {} is outside the take's window {lo}..={hi}", p.request, p.offset)));
     }
-    progress(size, size);
-    Ok(Some(pairs))
+    Ok(pairs)
 }
 
 /// Walk the capture and list its pairs in request order. Reads one header
@@ -1417,6 +1462,315 @@ pub fn scan_pairs(take: &Take, mut progress: impl FnMut(u64, u64) -> bool) -> Re
     pairs.sort_by_key(|p| p.request);
     progress(size, size);
     Ok(Some(pairs))
+}
+
+// ── The take's own list of its records ─────────────────────────────────
+
+/// How many records of a listed capture have their headers read, spread
+/// evenly over the file with its first and its last among them
+/// ([`listed_pairs`]).
+const LIST_HEADERS_READ: usize = 8;
+
+/// The columns of a list that say where a record lies; when the exposures
+/// of the frames in it started, where it holds a pair or one lens's frame;
+/// and which frame it holds, where it holds one eye's.
+const LIST_PLACE: [&str; 2] = ["file_offset", "record_bytes"];
+const LIST_STARTS: [&str; 2] = ["cam0_exposure_start_ns", "cam1_exposure_start_ns"];
+const LIST_EYE: [&str; 4] = ["eye", "hardware_frame", "exposure_start_ns", "exposure_duration_ns"];
+
+/// A comma-separated list with a first row of column names.
+struct Table<'a> {
+    file: &'a str,
+    names: Vec<&'a str>,
+    rows: Vec<&'a str>,
+}
+
+impl<'a> Table<'a> {
+    fn parse(file: &'a str, text: &'a str) -> Option<Self> {
+        let mut lines = text.trim_start_matches('\u{feff}').lines().map(str::trim).filter(|l| !l.is_empty());
+        let names = lines.next()?.split(',').map(str::trim).collect();
+        Some(Self { file, names, rows: lines.collect() })
+    }
+
+    fn column(&self, name: &str) -> Option<usize> {
+        self.names.iter().position(|n| *n == name)
+    }
+
+    fn has(&self, names: &[&str]) -> bool {
+        names.iter().all(|n| self.column(n).is_some())
+    }
+
+    /// The columns `names`, which the list is known to have ([`Self::has`]).
+    fn columns<const N: usize>(&self, names: [&str; N]) -> [usize; N] {
+        names.map(|n| self.column(n).unwrap_or(usize::MAX))
+    }
+
+    /// Row `row`'s cells in `columns`: whole numbers, `None` for an empty
+    /// cell. `Err` for a row that ends before one of them, or a cell that
+    /// is no whole number.
+    fn numbers<const N: usize>(&self, row: usize, columns: [usize; N]) -> Result<[Option<u64>; N]> {
+        let cells: Vec<&str> = self.rows[row].split(',').map(str::trim).collect();
+        let mut out = [None; N];
+        for (slot, column) in out.iter_mut().zip(columns) {
+            let cell = cells.get(column).ok_or_else(|| err(format!("row {} of {} is short", row + 2, self.file)))?;
+            if !cell.is_empty() {
+                *slot = Some(cell.parse::<u64>().map_err(|_| err(format!("row {} of {} has \"{cell}\" for a number", row + 2, self.file)))?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The list has all that the pairs of a take in `layout` are made of.
+    fn lists_pairs_of(&self, layout: Layout) -> bool {
+        self.has(&LIST_PLACE) && match layout {
+            Layout::EyeRecords(_) => self.has(&LIST_EYE),
+            _ => self.has(&["request"]) && self.has(&LIST_STARTS),
+        }
+    }
+}
+
+/// A capture, read for the headers of its records.
+struct Headers {
+    file: File,
+    head: Vec<u8>,
+}
+
+impl Headers {
+    fn of(take: &Take) -> Result<Self> {
+        Ok(Self { file: File::open(take.capture_path())?, head: vec![0u8; BLOCK as usize] })
+    }
+
+    /// The header of the record at `offset`.
+    fn at(&mut self, offset: u64) -> Result<&[u8]> {
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.read_exact(&mut self.head).map_err(|_| err(format!("truncated header at byte {offset}")))?;
+        Ok(&self.head)
+    }
+}
+
+/// The records at `places` (each its first byte and its length, in file
+/// order) are the whole capture: each a whole number of blocks and more
+/// than a header, the first at byte 0, each where the one before it ends,
+/// the last ending with the file.
+fn records_fill_the_capture(places: impl Iterator<Item = (u64, u64)>, size: u64) -> Result<()> {
+    let mut at = 0u64;
+    for (offset, len) in places {
+        if len % BLOCK != 0 || len <= BLOCK {
+            return Err(err(format!("the list gives the record at byte {offset} a length of {len}")));
+        }
+        if offset != at {
+            return Err(err(format!("the list has a record at byte {offset} where the one before it ends at byte {at}")));
+        }
+        at = offset.checked_add(len).ok_or_else(|| err(format!("the list gives the record at byte {offset} a length of {len}")))?;
+    }
+    if at != size {
+        return Err(err(format!("the list's records end at byte {at}, the capture at byte {size}")));
+    }
+    Ok(())
+}
+
+/// Which of `count` records in file order have their headers read: at most
+/// [`LIST_HEADERS_READ`], evenly spread, the first and the last among them.
+fn headers_read(count: usize) -> Vec<usize> {
+    let most = LIST_HEADERS_READ.max(2);
+    if count <= most {
+        return (0..count).collect();
+    }
+    (0..most).map(|i| i * (count - 1) / (most - 1)).collect()
+}
+
+/// The one kind of record the headers read are of: `kind` so far, and the
+/// record at `offset` is of `this` kind.
+fn of_one_kind(kind: &mut Option<Profile>, this: Profile, offset: u64) -> Result<()> {
+    if kind.replace(this).is_some_and(|before| before != this) {
+        return Err(err(format!("the record at byte {offset} is of another kind than the ones read before it")));
+    }
+    Ok(())
+}
+
+/// The pairs of `take` from its own list of its records, as [`scan_pairs`]
+/// gives them, without the walk. `Ok(None)`: the take has no such list (or
+/// is an archive copy, which has its take's lists and is not the capture
+/// they are of). `Err`: it has one that cannot be gone by, and why; the
+/// capture is then to be walked.
+///
+/// The list is not taken at its word. Its records must be the whole
+/// capture ([`records_fill_the_capture`]) and must come to what the
+/// camera's closing record states, as a walk's must: the number of pairs
+/// (and of each sensor's frames, where each is a record of its own),
+/// request numbers used once and inside the window, stamps that are not
+/// zero. Then the headers of [`LIST_HEADERS_READ`] records are read (and
+/// of the first record of each sensor, where each has its own), and each
+/// must be a record of the take's layout that carries what its row says:
+/// the request, or the sensor and its frame number; the stamps; the
+/// length; the integration time where the header has one.
+///
+/// Those headers also give what no list has, the kind of record: all of
+/// them must be of one kind, which is taken for every record of the
+/// capture. (No capture has been seen to hold two kinds; a record of
+/// another kind than its neighbours would decode as what it is all the
+/// same, by its own header.)
+///
+/// A row that is wrong where no header was read shows when its pair is
+/// decoded: [`decode_pair`] holds the number and the stamps of the header
+/// it finds against the pair's entry, and a wrong length leaves no record
+/// where the next one is looked for. An integration time is held against
+/// nothing then.
+pub fn listed_pairs(take: &Take) -> Result<Option<Vec<PairEntry>>> {
+    // The lists the take has, the ones it names first; no more are read than it takes.
+    let mut names: Vec<&str> = Vec::new();
+    for name in [take.record_list.as_deref(), take.frame_list.as_deref(), Some(RECORD_LIST_FILE), Some(FRAME_LIST_FILE)].into_iter().flatten() {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let mut texts: Vec<(&str, String)> = Vec::new();
+    for name in names {
+        let Ok(text) = std::fs::read_to_string(take.dir.join(name)) else { continue };
+        let found = Table::parse(name, &text).is_some_and(|t| t.lists_pairs_of(take.layout));
+        texts.push((name, text));
+        if found {
+            break;
+        }
+    }
+    let tables: Vec<Table> = texts.iter().filter_map(|(name, text)| Table::parse(name, text)).collect();
+    let Some(placed) = tables.iter().find(|t| t.lists_pairs_of(take.layout)).or_else(|| tables.iter().find(|t| t.has(&LIST_PLACE))) else {
+        return Ok(None);
+    };
+    let mut headers = Headers::of(take)?;
+    if is_archive_record(headers.at(0)?) {
+        return Ok(None);
+    }
+    match take.layout {
+        Layout::EyeRecords(_) => listed_eye_pairs(take, placed, &mut headers),
+        _ => listed_record_pairs(take, placed, &tables, &mut headers),
+    }.map(Some)
+}
+
+/// [`listed_pairs`] of a capture with a record for each eye, from the list
+/// `placed`: a row a record.
+fn listed_eye_pairs(take: &Take, placed: &Table, headers: &mut Headers) -> Result<Vec<PairEntry>> {
+    if !placed.has(&LIST_EYE) {
+        return Err(err(format!("{} says where the records lie and not which frames they hold", placed.file)));
+    }
+    let columns = placed.columns(["eye", "hardware_frame", "exposure_start_ns", "exposure_duration_ns", "file_offset", "record_bytes"]);
+    let mut records: Vec<(usize, EyeRecord)> = Vec::with_capacity(placed.rows.len());
+    for row in 0..placed.rows.len() {
+        let [Some(eye @ 0..=1), Some(hardware), Some(exposure_ns), Some(shutter_ns), Some(offset), Some(len)] = placed.numbers(row, columns)? else {
+            return Err(err(format!("row {} of {} does not say which frame its record holds", row + 2, placed.file)));
+        };
+        if exposure_ns == 0 {
+            return Err(err(format!("frame {hardware} of sensor {eye} at byte {offset} has no exposure time")));
+        }
+        records.push((eye as usize, EyeRecord { hardware, exposure_ns, shutter_ns, offset, len }));
+    }
+    records.sort_unstable_by_key(|(_, r)| r.offset);
+    records_fill_the_capture(records.iter().map(|(_, r)| (r.offset, r.len)), take.capture_bytes)?;
+    // The headers read: the spread ones, and the first record of each sensor.
+    let mut read = headers_read(records.len());
+    read.extend([0, 1].into_iter().filter_map(|eye| records.iter().position(|(e, _)| *e == eye)));
+    read.sort_unstable();
+    read.dedup();
+    let mut kind: Option<Profile> = None;
+    let mut before: Option<u32> = None;
+    for i in read {
+        let (eye, listed) = records[i];
+        let h = EyeHeader::parse(headers.at(listed.offset)?, take.format(), listed.offset)?;
+        if (h.eye, h.hardware, h.exposure_ns, h.shutter_ns, h.len) != (eye, listed.hardware, listed.exposure_ns, listed.shutter_ns, listed.len) {
+            return Err(err(format!("the record at byte {} holds frame {} of sensor {}, not what the list says of it", listed.offset, h.hardware, h.eye)));
+        }
+        of_one_kind(&mut kind, h.profile, listed.offset)?;
+        if before.replace(h.sequence).is_some_and(|b| h.sequence <= b) {
+            return Err(err(format!("the record at byte {} is out of its place in the file", listed.offset)));
+        }
+    }
+    let Some(kind) = kind else {
+        return Err(err("the list holds no records"));
+    };
+    let mut eyes: [Vec<EyeRecord>; 2] = Default::default();
+    for (eye, record) in records {
+        eyes[eye].push(record);
+    }
+    pairs_of_eyes(take, eyes, kind)
+}
+
+/// [`listed_pairs`] of a capture whose records hold a pair each, or one
+/// lens's frame, from the list `placed`: a row a record. Its stamps are the
+/// list's own, or those another of the take's lists (`tables`) has for the
+/// request.
+fn listed_record_pairs(take: &Take, placed: &Table, tables: &[Table], headers: &mut Headers) -> Result<Vec<PairEntry>> {
+    let timed = [placed].into_iter().chain(tables).find(|t| t.has(&["request"]) && t.has(&LIST_STARTS))
+        .ok_or_else(|| err(format!("{} says where the records lie, and no list of the take when their exposures started", placed.file)))?;
+    if !placed.has(&["request"]) {
+        return Err(err(format!("{} does not number its records", placed.file)));
+    }
+    let stamps_of = |table: &Table, row: usize| -> Result<(u64, [Option<u64>; 2])> {
+        let [request, first, second] = table.numbers(row, table.columns(["request", LIST_STARTS[0], LIST_STARTS[1]]))?;
+        let request = request.ok_or_else(|| err(format!("row {} of {} has no request number", row + 2, table.file)))?;
+        Ok((request, [first, second]))
+    };
+    let elsewhere: Option<std::collections::HashMap<u64, [Option<u64>; 2]>> = if std::ptr::eq(timed, placed) {
+        None
+    } else {
+        Some((0..timed.rows.len()).map(|row| stamps_of(timed, row)).collect::<Result<_>>()?)
+    };
+    let columns = placed.columns(["request", "file_offset", "record_bytes"]);
+    let mask_at = placed.column("eye_mask");
+    let (lo, hi) = take.seal.request_window;
+    // A row: its request, where its record lies, its stamps.
+    let mut rows: Vec<(u32, u64, u64, [u64; 2])> = Vec::with_capacity(placed.rows.len());
+    let mut seen = std::collections::HashSet::with_capacity(placed.rows.len());
+    for row in 0..placed.rows.len() {
+        let [Some(request), Some(offset), Some(len)] = placed.numbers(row, columns)? else {
+            return Err(err(format!("row {} of {} does not say where its record lies", row + 2, placed.file)));
+        };
+        let starts = match &elsewhere {
+            None => stamps_of(placed, row)?.1,
+            Some(of) => *of.get(&request).ok_or_else(|| err(format!("{} has no request {request}", timed.file)))?,
+        };
+        // Both sensors' stamps of a pair; of a take of one lens its sensor's, twice, and none of the other's.
+        let (mask, exposure_ns) = match (take.layout.single_channel(), starts) {
+            (None, [Some(first), Some(second)]) => (3, [first, second]),
+            (Some(channel), _) if starts[1 - channel].is_none() => (1 << channel, [starts[channel].unwrap_or(0); 2]),
+            _ => return Err(err(format!("the list does not have the stamps of request {request} that a take of this layout has"))),
+        };
+        if mask_at.is_some_and(|at| !matches!(placed.numbers(row, [at]), Ok([Some(m)]) if m == mask)) {
+            return Err(err(format!("the list has request {request} as a record of other sensors than the take's")));
+        }
+        let request = u32::try_from(request).map_err(|_| err(format!("request {request} is out of range")))?;
+        if take.window_numbers_records() && (request < lo || request > hi) {
+            return Err(err(format!("request {request} at byte {offset} is outside the take's window {lo}..={hi}")));
+        }
+        if !seen.insert(request) {
+            return Err(err(format!("duplicate request {request} at byte {offset}")));
+        }
+        if exposure_ns[0] == 0 || exposure_ns[1] == 0 {
+            return Err(err(format!("request {request} at byte {offset} has no exposure time")));
+        }
+        rows.push((request, offset, len, exposure_ns));
+    }
+    if rows.len() as u64 != take.seal.pairs {
+        return Err(err(format!("the list holds {} pairs, the camera closed the take with {}", rows.len(), take.seal.pairs)));
+    }
+    rows.sort_unstable_by_key(|&(_, offset, _, _)| offset);
+    records_fill_the_capture(rows.iter().map(|&(_, offset, len, _)| (offset, len)), take.capture_bytes)?;
+    let mut kind: Option<Profile> = None;
+    for i in headers_read(rows.len()) {
+        let (request, offset, len, exposure_ns) = rows[i];
+        let h = Header::parse(headers.at(offset)?, take.format(), offset)?;
+        if (h.request, h.exposure_ns, h.record_len()) != (request, exposure_ns, len) {
+            return Err(err(format!("the record at byte {offset} holds request {}, not what the list says of it", h.request)));
+        }
+        of_one_kind(&mut kind, h.profile, offset)?;
+    }
+    let Some(profile) = kind else {
+        return Err(err("the list holds no records"));
+    };
+    let mut pairs: Vec<PairEntry> = rows.into_iter()
+        .map(|(request, offset, len, exposure_ns)| PairEntry { request, offset, len, profile, exposure_ns, other: None, shutter_ns: [0; 2] })
+        .collect();
+    pairs.sort_by_key(|p| p.request);
+    Ok(pairs)
 }
 
 /// Request numbers of the window the capture does not hold, in order. For a
@@ -2926,6 +3280,63 @@ pub(crate) mod test_support {
             window.0, window.1, bytes.len(), n = records.len())).unwrap();
     }
 
+    /// A record of `layout` (a pair, or a frame of one lens) that is its
+    /// header and nothing else: every tile `tile` bytes of zeros. A listing
+    /// reads no more of a record than this has; it does not decode. A frame
+    /// of one lens has its stamp from `exposure_ns[0]`, `request + 3` for
+    /// the sensor's frame number and 10 ms of integration time.
+    pub fn bare_record(layout: Layout, profile: Profile, request: u32, exposure_ns: [u64; 2], tile: u32) -> Vec<u8> {
+        assert!(profile.layout_is(layout) && tile > 4);
+        let (side, per_eye) = (layout.width() as u32, layout.tiles_per_eye() as u32);
+        let mut out = vec![0u8; BLOCK as usize];
+        out[..8].copy_from_slice(profile.signature());
+        let fields: Vec<(usize, u32)> = match layout {
+            Layout::Single { .. } => vec![(8, request), (12, side), (16, side), (20, per_eye)],
+            _ => vec![(8, BLOCK as u32), (12, request), (16, side), (20, side), (24, per_eye), (28, if layout == Layout::Paired { THRESHOLD } else { 0 })],
+        };
+        for (o, v) in fields {
+            out[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let stamps: [(usize, u64); 3] = match layout {
+            Layout::Single { .. } => [(24, request as u64 + 3), (32, exposure_ns[0]), (40, 10_000_000)],
+            _ => [(32, exposure_ns[0]), (40, exposure_ns[1]), (40, exposure_ns[1])],
+        };
+        for (o, v) in stamps {
+            out[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        for i in 0..layout.tiles() {
+            out[48 + 4 * i..52 + 4 * i].copy_from_slice(&tile.to_le_bytes());
+        }
+        out.resize(out.len() + layout.tiles() * pad(tile as u64) as usize, 0);
+        out
+    }
+
+    /// A record of one eye's frame of `frame` that is its header and
+    /// nothing else: every stripe `stripe` bytes of zeros ([`bare_record`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn bare_eye_record(profile: Profile, frame: EyeFrame, eye: usize, sequence: u32, hardware: u64, exposure_ns: u64, shutter_ns: u64, stripe: u32) -> Vec<u8> {
+        let (mode, quantiser) = profile.eye_record().expect("a profile of a record for one eye");
+        let stripes = frame.stripes();
+        let payload = stripes as u64 * (4 + stripe as u64);
+        let len = BLOCK + pad(payload);
+        let mut out = vec![0u8; len as usize];
+        out[..8].copy_from_slice(profile.signature());
+        for (o, v) in [
+            (8, 2), (12, len as u32), (16, payload as u32), (20, eye as u32), (24, 1000 * eye as u32 + sequence), (28, sequence),
+            (32, frame.width as u32), (36, frame.height as u32), (40, frame.coded as u32), (44, stripes as u32),
+            (48, quantiser[0]), (52, quantiser[1]), (56, quantiser[2]), (88, mode),
+        ] {
+            out[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (o, v) in [(96, hardware), (104, exposure_ns), (112, shutter_ns)] {
+            out[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        for i in 0..stripes {
+            out[128 + 4 * i..132 + 4 * i].copy_from_slice(&stripe.to_le_bytes());
+        }
+        out
+    }
+
     /// The symbol a record for one eye stores a 10-bit `value` as.
     pub fn eye_symbol(profile: Profile, value: u16) -> u16 {
         match value {
@@ -3190,6 +3601,235 @@ mod tests {
         std::fs::write(dir.join(FRAMES_FILE), "{}\n").unwrap();
         assert_eq!(read_take(&dir).unwrap(), Err(TakeProblem::FramesOnly));
         assert!(TakeProblem::FramesOnly.to_string().contains("DNG"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The columns of a list with a row a pair and both stamps in it, and
+    /// its rows for `pairs` in the order given: the sensors a record holds
+    /// (`mask`) and, for a take of one lens (`one`), that sensor's stamp
+    /// alone.
+    const PAIR_COLUMNS: &str = "request,file_offset,record_bytes,eye_mask,cam0_exposure_start_ns,cam1_exposure_start_ns,cam0_hardware_frame,cam1_hardware_frame";
+
+    fn pair_rows(pairs: &[PairEntry], one: Option<usize>) -> String {
+        let mut text = format!("{PAIR_COLUMNS}\n");
+        for p in pairs {
+            let (mask, stamps, frames) = match one {
+                None => (3, format!("{},{}", p.exposure_ns[0], p.exposure_ns[1]), ",".to_owned()),
+                Some(0) => (1, format!("{},", p.exposure_ns[0]), format!("{},", p.request + 3)),
+                Some(_) => (2, format!(",{}", p.exposure_ns[1]), format!(",{}", p.request + 3)),
+            };
+            text += &format!("{},{},{},{mask},{stamps},{frames}\n", p.request, p.offset, p.len);
+        }
+        text
+    }
+
+    /// `pairs` as they lie in the file.
+    fn in_file_order(pairs: &[PairEntry]) -> Vec<PairEntry> {
+        let mut out = pairs.to_vec();
+        out.sort_by_key(|p| p.offset);
+        out
+    }
+
+    /// Twelve pairs at 60 fps, written out of request order and of unlike
+    /// lengths, request 24 never saved: the take, and what a walk lists.
+    fn a_take_to_list(dir: &Path) -> (Take, Vec<PairEntry>) {
+        let records: Vec<Vec<u8>> = [14u32, 12, 13, 15, 17, 16, 18, 19, 21, 20, 22, 23].iter().enumerate()
+            .map(|(i, &request)| {
+                let start = 1_000_000 + request as u64 * 16_683_333;
+                bare_record(Layout::Paired, Profile::Raised60, request, [start, start + 700], if i % 3 == 0 { 5000 } else { 77 })
+            }).collect();
+        write_take(dir, 60, (12, 24), &records);
+        let take = read_take(dir).unwrap().unwrap();
+        let walked = scan_pairs(&take, |_, _| true).unwrap().unwrap();
+        assert_eq!((walked.len(), walked[0].request, walked[0].offset > walked[1].offset), (12, 12, false));
+        assert!(walked[2].offset < walked[1].offset, "the records lie out of request order");
+        (take, walked)
+    }
+
+    /// A take's own list of its records gives the pairs a walk of the
+    /// capture gives, entry for entry, in each layout and from each shape
+    /// of list.
+    #[test]
+    fn a_takes_list_of_its_records_gives_the_pairs_of_a_walk() {
+        let dir = temp_dir("listed");
+        let (take, walked) = a_take_to_list(&dir);
+        // No list: nothing to go by.
+        assert_eq!(listed_pairs(&take).unwrap(), None);
+        // A row a record, in file order, under the name a take's list has where its clip names none.
+        std::fs::write(dir.join(RECORD_LIST_FILE), pair_rows(&in_file_order(&walked), None)).unwrap();
+        assert_eq!(listed_pairs(&take).unwrap().as_deref(), Some(&walked[..]));
+        // The rows in another order, in the file the clip names.
+        std::fs::remove_file(dir.join(RECORD_LIST_FILE)).unwrap();
+        std::fs::write(dir.join("records.csv"), pair_rows(&walked, None).replace('\n', "\r\n")).unwrap();
+        assert_eq!(listed_pairs(&take).unwrap(), None);
+        let clip = std::fs::read_to_string(dir.join(CLIP_FILE)).unwrap();
+        std::fs::write(dir.join(CLIP_FILE), clip.replacen('{', r#"{"frame_index":"records.csv","#, 1)).unwrap();
+        let named = read_take(&dir).unwrap().unwrap();
+        assert_eq!(named.record_list.as_deref(), Some("records.csv"));
+        assert_eq!(listed_pairs(&named).unwrap().as_deref(), Some(&walked[..]));
+        std::fs::remove_file(dir.join("records.csv")).unwrap();
+        // A list of the records' places alone goes with the list of the frames' stamps, by request.
+        let places: String = walked.iter().map(|p| format!("{},{},{}\n", p.request, p.offset, p.len)).collect();
+        std::fs::write(dir.join(RECORD_LIST_FILE), format!("request,file_offset,record_bytes\n{places}")).unwrap();
+        assert!(listed_pairs(&take).unwrap_err().to_string().contains("when their exposures started"));
+        let stamps: String = walked.iter().rev().map(|p| format!("{},{},{},7\n", p.request, p.exposure_ns[0], p.exposure_ns[1])).collect();
+        std::fs::write(dir.join(FRAME_LIST_FILE), format!("request,cam0_exposure_start_ns,cam1_exposure_start_ns,other\n{stamps}")).unwrap();
+        assert_eq!(listed_pairs(&take).unwrap().as_deref(), Some(&walked[..]));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Frames of another size: the list of the frames has the places too, and is the one the clip names.
+        let dir = temp_dir("listed-frame");
+        let frame = frame_of(3968);
+        let records: Vec<Vec<u8>> = [301u32, 300, 302, 303].iter()
+            .map(|&request| bare_record(Layout::PairedOf(frame), Profile::Frame10, request, [request as u64 * 1_000_000, request as u64 * 1_000_000 + 1406], 40 + request)).collect();
+        write_frame_take(&dir, frame, 60, (64, 1023), (300, 303), &records);
+        let take = read_take(&dir).unwrap().unwrap();
+        let walked = scan_pairs(&take, |_, _| true).unwrap().unwrap();
+        assert_eq!(take.frame_list.as_deref(), Some(FRAME_LIST_FILE));
+        let rows: String = walked.iter().map(|p| format!("{},{},{},{},{},{},{},0,0\n", p.request, p.offset, p.len, p.request + 3, p.request + 3, p.exposure_ns[0], p.exposure_ns[1])).collect();
+        std::fs::write(dir.join(FRAME_LIST_FILE), format!("request,file_offset,record_bytes,cam0_hardware_frame,cam1_hardware_frame,cam0_exposure_start_ns,cam1_exposure_start_ns,cam0_sof_ns,cam1_sof_ns\n{rows}")).unwrap();
+        assert_eq!((walked.len(), listed_pairs(&take).unwrap().as_deref()), (4, Some(&walked[..])));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // One lens: its sensor's stamp, and the list of its frames (which has no places) is no list of records.
+        for channel in 0..2 {
+            let dir = temp_dir("listed-one");
+            let layout = Layout::Single { channel };
+            let records: Vec<Vec<u8>> = (0..3u32).map(|i| bare_record(layout, [Profile::Single10Split, Profile::Single10][channel], 50 + i, [9_000_000 + i as u64 * 33_366_667; 2], 100 + i)).collect();
+            write_single_take(&dir, channel, (53, 55), &records);
+            std::fs::write(dir.join(FRAME_LIST_FILE), "request,hardware_frame,exposure_timestamp_ns,exposure_duration_ns\n50,53,9000000,10000000\n").unwrap();
+            let take = read_take(&dir).unwrap().unwrap();
+            let walked = scan_pairs(&take, |_, _| true).unwrap().unwrap();
+            assert_eq!(listed_pairs(&take).unwrap(), None);
+            std::fs::write(dir.join(RECORD_LIST_FILE), pair_rows(&walked, Some(channel))).unwrap();
+            assert_eq!((walked.len(), listed_pairs(&take).unwrap().as_deref()), (3, Some(&walked[..])));
+            // The other sensor's rows are not this take's.
+            std::fs::write(dir.join(RECORD_LIST_FILE), pair_rows(&walked, Some(1 - channel))).unwrap();
+            assert!(listed_pairs(&take).is_err());
+            std::fs::write(dir.join(RECORD_LIST_FILE), pair_rows(&walked, None)).unwrap();
+            assert!(listed_pairs(&take).is_err());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A list that is not the capture's is not gone by, and says why.
+    #[test]
+    fn a_list_that_is_not_the_captures_is_not_gone_by() {
+        let dir = temp_dir("mislisted");
+        let (take, walked) = a_take_to_list(&dir);
+        let filed = in_file_order(&walked);
+        let good = pair_rows(&filed, None);
+        let refused = |text: String| -> String {
+            std::fs::write(dir.join(RECORD_LIST_FILE), text).unwrap();
+            listed_pairs(&take).unwrap_err().to_string()
+        };
+        let rows: Vec<&str> = good.lines().collect();
+        let without = |row: usize| rows.iter().enumerate().filter(|(i, _)| *i != row).map(|(_, l)| format!("{l}\n")).collect::<String>();
+        // A row short of the camera's count: a record in the middle, and the last one.
+        assert!(refused(without(5)).contains("the camera closed the take with 12"));
+        // As many rows as the camera counts, that are not the whole capture: a hole, an overlap, an end short of the file's.
+        let moved = |row: usize, to: PairEntry| {
+            let mut pairs = filed.clone();
+            pairs[row] = to;
+            pair_rows(&pairs, None)
+        };
+        assert!(refused(moved(4, PairEntry { offset: filed[4].offset + BLOCK, ..filed[4] })).contains("where the one before it ends"));
+        assert!(refused(moved(4, PairEntry { len: filed[4].len + BLOCK, ..filed[4] })).contains("where the one before it ends"));
+        assert!(refused(moved(11, PairEntry { len: filed[11].len - BLOCK, ..filed[11] })).contains("the capture at byte"));
+        assert!(refused(moved(11, PairEntry { len: filed[11].len + 1, ..filed[11] })).contains("a length of"));
+        // What a walk refuses: a request twice, one outside the window, no stamp.
+        assert!(refused(moved(3, PairEntry { request: filed[2].request, ..filed[3] })).contains("duplicate"));
+        assert!(refused(moved(3, PairEntry { request: 25, ..filed[3] })).contains("outside the take's window"));
+        assert!(refused(moved(3, PairEntry { exposure_ns: [0, 5], ..filed[3] })).contains("no exposure time"));
+        // A record whose header is read and does not carry what its row says: the first, the last.
+        assert!(refused(moved(0, PairEntry { exposure_ns: [filed[0].exposure_ns[0] + 1, filed[0].exposure_ns[1]], ..filed[0] })).contains("not what the list says"));
+        let swapped = {
+            let mut pairs = filed.clone();
+            (pairs[11].request, pairs[10].request) = (filed[10].request, filed[11].request);
+            pair_rows(&pairs, None)
+        };
+        assert!(refused(swapped).contains("not what the list says"));
+        // Rows of other sensors than a pair's, a cell that is no number, a row that stops early.
+        assert!(refused(good.replace(",3,", ",1,")).contains("other sensors"));
+        assert!(refused(good.replacen(&format!("\n{},", filed[0].request), "\nx,", 1)).contains("for a number"));
+        assert!(refused(format!("{good}99")).contains("is short"));
+        // The list holds: it is gone by.
+        std::fs::write(dir.join(RECORD_LIST_FILE), &good).unwrap();
+        assert_eq!(listed_pairs(&take).unwrap().as_deref(), Some(&walked[..]));
+
+        // A few headers are read, not every one: a record between them that is no record goes through the
+        // listing (a walk stops at it), and one of them that is no record does not.
+        let capture = std::fs::read(take.capture_path()).unwrap();
+        let read = headers_read(filed.len());
+        assert_eq!((read.len(), read[0], read[read.len() - 1]), (LIST_HEADERS_READ, 0, 11));
+        let unread = (0..filed.len()).find(|i| !read.contains(i)).unwrap();
+        let damaged_at = |entry: &PairEntry| {
+            let mut bytes = capture.clone();
+            bytes[entry.offset as usize..entry.offset as usize + 8].fill(0);
+            std::fs::write(take.capture_path(), bytes).unwrap();
+        };
+        damaged_at(&filed[unread]);
+        assert!(scan_pairs(&take, |_, _| true).is_err());
+        assert_eq!(listed_pairs(&take).unwrap().as_deref(), Some(&walked[..]));
+        damaged_at(&filed[read[3]]);
+        assert!(listed_pairs(&take).unwrap_err().to_string().contains("unsupported signature"));
+        // Records of two kinds among the headers read: no one kind to give the others.
+        let mut bytes = capture.clone();
+        let at = filed[read[2]].offset as usize;
+        bytes[at..at + 8].copy_from_slice(Profile::Coarse60.signature());
+        std::fs::write(take.capture_path(), bytes).unwrap();
+        assert!(listed_pairs(&take).unwrap_err().to_string().contains("another kind"));
+        // An archive copy carries its take's lists, which are not of its capture: nothing to go by.
+        let mut bytes = capture.clone();
+        bytes[..8].copy_from_slice(ARCHIVE_SIGNATURE);
+        std::fs::write(take.capture_path(), bytes).unwrap();
+        assert_eq!(listed_pairs(&take).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A capture with a record for each eye: its list has a row an eye's
+    /// record, and gives the pairs a walk pairs.
+    #[test]
+    fn a_list_of_each_eyes_records_gives_the_pairs_of_a_walk() {
+        let dir = temp_dir("listed-eyes");
+        let frame = EYE_FRAMES[1];
+        let profile = Profile::EyeScaledNear;
+        // Ten frames of the first sensor and nine of the second, written as they came: the first sensor's
+        // first frame has no partner, and a pair's two frames start 22 µs apart.
+        let step = 33_366_667u64;
+        let frames: Vec<(usize, u64, u64)> = (0..10u64).map(|k| (0, 300 + k, 5_000_000 + k * step))
+            .chain((0..9u64).map(|j| (1, 120 + j, 5_000_000 + (j + 1) * step - 22_604)))
+            .collect();
+        let mut order: Vec<usize> = (0..frames.len()).collect();
+        order.sort_by_key(|&i| (frames[i].2 + if frames[i].0 == 0 { 40_000_000 } else { 0 }, frames[i].0));
+        let (mut records, mut rows, mut at) = (Vec::new(), String::new(), 0u64);
+        for (sequence, &i) in order.iter().enumerate() {
+            let (eye, hardware, start) = frames[i];
+            let record = bare_eye_record(profile, frame, eye, sequence as u32 + 1, hardware, start, 16_992_000, 9 + 300 * (sequence as u32 % 3));
+            rows += &format!("{eye},{},{hardware},{start},16992000,{at},{}\n", 1001 * eye + sequence + 2, record.len());
+            at += record.len() as u64;
+            records.push(record);
+        }
+        write_eye_take(&dir, frame, 30, (301, 309), 9, [10, 9], &records);
+        let take = read_take(&dir).unwrap().unwrap();
+        let walked = scan_pairs(&take, |_, _| true).unwrap().unwrap();
+        assert_eq!((walked.len(), walked[0].request, walked[8].request, walked[0].shutter_ns), (9, 301, 309, [16_992_000; 2]));
+        assert_eq!(listed_pairs(&take).unwrap(), None);
+        let columns = "eye,request,hardware_frame,exposure_start_ns,exposure_duration_ns,file_offset,record_bytes";
+        let list = |rows: &str| {
+            std::fs::write(dir.join(RECORD_LIST_FILE), format!("{columns}\n{rows}")).unwrap();
+            listed_pairs(&take)
+        };
+        assert_eq!(list(&rows).unwrap().as_deref(), Some(&walked[..]));
+        // A frame of the second sensor given to the first: the sensors' counts are not the camera's.
+        let second = rows.lines().position(|l| l.starts_with("1,")).unwrap();
+        let given: String = rows.lines().enumerate().map(|(i, l)| if i == second { format!("0{}\n", &l[1..]) } else { format!("{l}\n") }).collect();
+        assert!(list(&given).is_err());
+        // An integration time that is not the header's, in a record whose header is read.
+        assert!(list(&rows.replacen(",16992000,", ",16992001,", 1)).unwrap_err().to_string().contains("not what the list says"));
+        // A list of places alone does not say which frames the records hold.
+        std::fs::write(dir.join(RECORD_LIST_FILE), "request,file_offset,record_bytes\n1,0,8192\n").unwrap();
+        assert!(listed_pairs(&take).unwrap_err().to_string().contains("not which frames"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3661,7 +4301,7 @@ mod tests {
             window.map_or(String::new(), |w| format!(r#","recorded_bayer_window_xywh":{w:?}"#)));
         let take_of = |layout: Layout| Take {
             dir: dir.clone(), layout, fps_setting: 30, width: layout.width() as u32, height: layout.height() as u32, cfa: CFA, black_level: 64, white_level: 1023, stated_levels: None,
-            clock_start: None, audio_file: None, audio_timing: None, sensor_metadata: Some("sensor-metadata.json".into()), exposure_file: None, white_balance_file: None,
+            clock_start: None, audio_file: None, audio_timing: None, sensor_metadata: Some("sensor-metadata.json".into()), exposure_file: None, white_balance_file: None, record_list: None, frame_list: None,
             seal: Seal { fps_setting: 30, request_window: (1, 1), received_pairs: 1, pairs: 1, bytes: 0, eye_frames: None, eye_gaps: None }, capture_bytes: 0,
         };
         let placed = |take: &Take, cam0: String, cam1: Option<String>| -> Option<[EyeWindow; 2]> {

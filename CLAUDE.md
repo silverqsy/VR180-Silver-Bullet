@@ -5732,6 +5732,65 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       `audio_source` on the window's thread too; the take is open by then.
     - **Windows: not compiled there.** Nothing in it is gated by platform.
 
+57. **A raw take that lists its own records is indexed from that list
+    (2026-11-28, Mac; UNRELEASED).** Item 56 left the walk as it was: the
+    first listing of a take reads one header a record across the capture.
+    Some takes have a list of where their records lie.
+    - **The lists** (`x6b.rs`, "A take's list of its records"). A
+      comma-separated list beside the capture, read by column NAME, from
+      the file `clip.json` names (`frame_index`, then `frames_file`), else
+      `frame-index.csv`, then `frames.csv`; no more files are read than it
+      takes. Three shapes: a row a pair with its place and both stamps
+      (takes of 3968², 4912² and 5504² have it as `frames.csv`, beside a
+      `frame-index.csv` of the places alone, which goes with a list of the
+      stamps by `request` where that is all there is); a row an eye's
+      record with its sensor, frame number, stamp and integration time
+      (5760², 6000², 4608×3968); a row a record with `eye_mask` and the
+      stamp of each sensor the record holds, for a pair or for one lens.
+    - **`x6b::listed_pairs(take)`** gives what `scan_pairs` gives.
+      `Ok(None)`: no such list (or an archive copy, which carries its
+      take's lists and is not the capture they are of). `Err`: a list that
+      is there and is not gone by, with the reason; `x6_raw::open` logs it
+      and walks. What a list is held against: its records make up the
+      whole capture (the first at byte 0, each where the one before ends,
+      the last ending with the file, whole blocks); the camera's closing
+      record (pairs, each sensor's frames, the window), requests once,
+      stamps not zero, as a walk checks them; and the headers of eight
+      records, spread over the file with the first and the last among them
+      (and the first of each sensor), each of which must carry what its row
+      says. No list says what KIND a record is of (its signature): the
+      kind is that of the headers read, which must all be one. Every kept
+      list on this Mac (102 takes) holds one kind; a record of another kind
+      would still decode by its own header.
+    - **What is not read.** What a take declares ABOUT its list in
+      `clip.json`, or a status beside it: the list stands or falls by the
+      capture. A row that is wrong where no header was read shows when its
+      pair is decoded (`decode_pair` holds the header's number and stamps
+      against the entry); an integration time is held against nothing
+      then.
+    - **Measured.** On real takes, the list against the walk's result,
+      entry for entry (`real_takes_list_as_their_headers_do`): 23 takes
+      that have a list of the first two shapes, 66 136 pairs, the same as
+      the pair list kept from each one's walk. The third shape on lists
+      written here from a walk's result for five real captures (3840² at
+      30, 50 and 60 fps, two takes of one lens), the same as a walk; no
+      take recorded with such a list was at hand. Time, a take of 162 GB
+      (11 333 records of 6000²) on a network volume of spinning drives,
+      idle: 75.8 s walked, 0.06 s from its list the first time and 0.02 s
+      after it. Two takes of 197 and 355 GB (17 547 and 30 126 records)
+      had been walked in 222 s and 310 s at their import that day, two
+      listings at a time: 0.05 s each from their lists.
+    - **Not changed.** A take without a list is walked as before, off the
+      window (item 56): the 3840×3840 takes and the takes of one lens at
+      hand have none. The kept list, its file and its rows.
+    - **Tests.** fisheye 90 (three: each layout and each shape against a
+      walk of the same capture; lists that are refused and why; a listing
+      that reads eight headers and no more), pipeline 317 (`open` goes by
+      the list and walks where it does not hold;
+      `real_takes_list_as_their_headers_do`, skipped unless
+      `VR180_RAW_TAKES` names folders of takes).
+    - **Windows: not compiled there.** Nothing in it is gated by platform.
+
 27. **2.5.5 release (2026-11-07, Mac) — PUBLISHED: tag `v2.5.5` @ `90f11b7`
    (`gh release edit v2.5.5 --draft=false --latest`; assets = DMG + mac app
    zip + darwin-only `latest.json`, live at `releases/latest/download/latest.json`
