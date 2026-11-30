@@ -3771,37 +3771,6 @@ fn upload_rgba16_for_preview(
     Ok(tex)
 }
 
-/// The X6 still's two factory lens entries (`[0]` = left half, `[1]` = right
-/// half) in the PREVIEW frame's pixels (`stream_w × stream_h` per half).
-/// Same window rule as `still_export::still_eye_calib` — the 15488×7744
-/// calibration frame sits at offset 0 in each 7760² half (trailer field
-/// 27; the default below when the trailer omits it) — with
-/// `stream_lens_calib`'s stream scale taking it to the binned size, so the
-/// preview's geometry is the export's at ½ (fx/fy/cx/cy × 0.5).
-fn still_lens_calibs(
-    still: &vr180_fisheye::dng::X6Still,
-    stream_w: u32,
-    stream_h: u32,
-) -> (vr180_fisheye::DjiLensCalib, vr180_fisheye::DjiLensCalib) {
-    let half_w = still.width / 2;
-    let half_h = still.height;
-    // Kandao QooCam: the DNG IS the lens record's canvas, one 6944² half per
-    // lens — the Kannala-Brandt record scaled to the preview size.
-    if let Some(k) = &still.kandao {
-        let (a, b) = vr180_pipeline::kandao_imu::lens_pair(&k.lenses, stream_w, stream_h);
-        // `lens_pair` is (lens 1, lens 0); the still caller wants (left, right) = (lens 0, lens 1).
-        return (b, a);
-    }
-    let crop = still.crop.unwrap_or(vr180_fisheye::InsvWindowCrop {
-        src_w: still.calib_frame.1, src_h: still.calib_frame.1,
-        dst_w: half_w, dst_h: half_h, offset_x: 0, offset_y: 0,
-    });
-    let geom = vr180_fisheye::InsvStreamGeometry::scaled_window(&crop, stream_w, stream_h);
-    let lens = |i: usize| vr180_pipeline::insv_imu::stream_lens_calib(
-        &still.lenses[i], &geom, stream_w, stream_h);
-    (lens(0), lens(1))
-}
-
 /// Still-photo preview arm (`SourceKind::Insta360Dng`, the Insta360 X6 `.dng`).
 ///
 /// No timeline, no video decoder, no IMU. The still is read once, each lens
@@ -3894,20 +3863,15 @@ fn run_still(
     );
 
     // ── Per-eye factory calibration at the preview size ──────────────
-    // The resolver's carrier is the video convention (lens_b = left eye,
-    // lens_a = right eye), so the un-swapped mapping lands the left half on
-    // the left eye and the user swap exchanges the halves — the same plain
-    // swap applied to the textures below. Calib-only: no quats, no gravity,
-    // so nothing downstream can mistake it for a stabilizable stream.
-    let (lens_left, lens_right) = still_lens_calibs(&still, src_w, src_h);
-    let calib_imu = vr180_fisheye::DjiOsvImu {
-        lens_a: lens_right, lens_b: lens_left, ..Default::default()
-    };
+    // The still's lens records as the resolver takes them: the carrier the
+    // export builds for the whole halves (`still_lens_carrier`), here at
+    // the binned size, so the preview's geometry is the export's at ½. The
+    // un-swapped mapping lands the left half on the left eye and the user
+    // swap exchanges the halves — the same plain swap applied to the
+    // textures below.
+    let calib_imu = vr180_pipeline::still_export::still_lens_carrier(&still, src_w, src_h)?;
     // The same carrier at the native half size, for the native tier.
-    let (nlens_left, nlens_right) = still_lens_calibs(&still, nat_w, nat_h);
-    let calib_imu_native = vr180_fisheye::DjiOsvImu {
-        lens_a: nlens_right, lens_b: nlens_left, ..Default::default()
-    };
+    let calib_imu_native = vr180_pipeline::still_export::still_lens_carrier(&still, nat_w, nat_h)?;
     // Seeds the per-eye Override UI with the in-file values (as the video
     // arms do), following the user swap.
     seed_detected_calib(&control, &calib_imu, src_w, src_h);

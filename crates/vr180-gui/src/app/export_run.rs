@@ -560,8 +560,10 @@ impl App {
                 // Still photo: one frame through the raw stage + projection,
                 // written as PNG / JPEG / linear DNG. Progress is reported as a
                 // 0..100 "frame" count so the export bar needs no special case.
+                let lens = cfg.lens_request();
                 let still_cfg = vr180_pipeline::still_export::StillExportConfig {
                     source_path: cfg.source_path.clone(),
+                    source_kind: cfg.source_kind,
                     output_path: cfg.output_path.clone(),
                     format: still_format.to_pipeline(),
                     eye_w: cfg.eye_w, eye_h: cfg.eye_h,
@@ -570,7 +572,8 @@ impl App {
                     develop: vr180_pipeline::raw_develop::DevelopParams::default(),
                     color_stack: cfg.color_stack.clone(),
                     projection: cfg.projection,
-                    lens_override: vr180_pipeline::still_export::StillLensOverride::from_export_cfg(&cfg),
+                    lens_preset: cfg.fisheye_preset.clone(),
+                    lens_override: [lens.left, lens.right],
                 };
                 let t0 = std::time::Instant::now();
                 vr180_pipeline::still_export::export_still(pipeline, &still_cfg, &|_stage, f| {

@@ -23,11 +23,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::dng_write::{self, DngCompression, LinearDngImage, LinearDngMeta, LookTable};
-use crate::fisheye_export::{FisheyeExportProjection, FISHEYE_OUT_FULL_FOV_DEG};
+use crate::fisheye_export::FisheyeExportProjection;
 use crate::gpu::{ColorStackPlan, Device, EquirectRotation, FisheyeCalib};
 use crate::insv_imu;
+use crate::lens_model::{EyeLensOverride, LensOutput, LensRequest};
 use crate::panomap::{mat3_mul_row_major, ViewAdjust};
 use crate::raw_develop::{self, DevelopParams, DngColorLike, GainMapLike, Half, LinearEye, RawParams, WhiteBalance};
+use crate::source_kind::SourceKind;
 use crate::{Error, Result};
 use vr180_fisheye::dng::{self as x6dng, X6Still};
 use vr180_fisheye::insta360::InsvWindowCrop;
@@ -58,6 +60,9 @@ impl StillFormat {
 #[derive(Debug, Clone)]
 pub struct StillExportConfig {
     pub source_path: PathBuf,
+    /// The still's kind as it was opened (an Insta360 or a QooCam DNG):
+    /// the camera whose preset an Override's missing coefficients come from.
+    pub source_kind: SourceKind,
     pub output_path: PathBuf,
     pub format: StillFormat,
     /// Output size per eye (half-equirect, square). The SBS file is
@@ -77,150 +82,83 @@ pub struct StillExportConfig {
     /// metadata path).
     pub color_stack: ColorStackPlan,
     /// Output projection — half-equirect VR180, the normalized
-    /// `FISHEYE_OUT_FULL_FOV_DEG` fisheye, or a reframed viewport — with
-    /// the per-eye calibration shaped exactly as the video export shapes it.
+    /// `FISHEYE_OUT_FULL_FOV_DEG` fisheye, or a reframed viewport.
     /// `eye_w × eye_h` is the per-eye frame of that projection (square for
     /// the fisheye, the viewport for a reframe).
     pub projection: FisheyeExportProjection,
-    /// Per-OUTPUT-eye manual lens Override (`[left, right]`; `None` = the
-    /// DNG's factory model). Mirrors the preview's resolver so export ==
-    /// preview when the user has edited an eye's FOV / centre / distortion.
-    pub lens_override: [Option<StillLensOverride>; 2],
+    /// The camera preset by name (empty or "Auto": the still's own camera)
+    /// and each OUTPUT eye's manual lens Override (`[left, right]`), as a
+    /// video export carries them. With the still's lens records they are
+    /// what the lens resolver is asked ([`Self::lens_request`]): the
+    /// resolver the preview asks, so the export's lens is the preview's.
+    pub lens_preset: String,
+    pub lens_override: [EyeLensOverride; 2],
 }
 
-/// One eye's manual lens Override for a still: a Kannala-Brandt lens
-/// described by the sidebar's fields, in place of the DNG's factory UCM
-/// model (the same substitution the video preview / export make).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct StillLensOverride {
-    /// Per-eye field of view (degrees) → `fx = w / fov`.
-    pub fov_deg: f32,
-    /// Principal point as a fraction of the eye frame.
-    pub cx_norm: f32,
-    pub cy_norm: f32,
-    /// KB k1–k4 (the caller substitutes the camera preset's when the
-    /// manual ones are all zero, as the preview resolver does).
-    pub k: [f32; 4],
-    pub k5: f32,
-    /// Brown-Conrady tangential `[p1, p2]`.
-    pub p: [f32; 2],
-}
-
-impl StillLensOverride {
-    /// The `[left, right]` output-eye Overrides from a video-style export
-    /// config (the GUI fills the same per-eye fields for every source kind).
-    /// Manual k1–k4 that are all zero take the camera preset's — the explicit
-    /// preset name wins, else the X6 preset — exactly as the video resolvers.
-    pub fn from_export_cfg(cfg: &crate::fisheye_export::FisheyeExportConfig) -> [Option<Self>; 2] {
-        use vr180_fisheye::presets;
-        let auto_name = if cfg.source_kind.is_kandao() { crate::kandao_imu::KANDAO_PRESET_NAME } else { "Insta360 X6" };
-        let preset = if !cfg.fisheye_preset.is_empty() && cfg.fisheye_preset != "Auto" {
-            presets::find(&cfg.fisheye_preset)
-        } else {
-            None
+impl StillExportConfig {
+    /// What decides the two output eyes' lens models besides the still's
+    /// own lens records ([`still_lens_carrier`]). A still's fisheye output
+    /// is the disc (it has no lens frame), and its frame is no crop of the
+    /// image circle, so there is no mask to pass.
+    pub fn lens_request(&self) -> LensRequest<'_> {
+        LensRequest {
+            kind: self.source_kind,
+            preset: &self.lens_preset,
+            swap_eyes: self.swap_eyes,
+            left: self.lens_override[0],
+            right: self.lens_override[1],
+            crop_mask: crate::gpu::CropMask::default(),
+            sbs_dewarp_fisheye: false,
+            output: match self.projection {
+                FisheyeExportProjection::HalfEquirect => LensOutput::HalfEquirect,
+                FisheyeExportProjection::Fisheye => LensOutput::Fisheye,
+                FisheyeExportProjection::Reframe { hfov_deg, defish } => LensOutput::Reframe {
+                    hfov_deg, defish,
+                    aspect: self.eye_w as f32 / self.eye_h.max(1) as f32,
+                },
+            },
         }
-        .or_else(|| presets::find(auto_name))
-        .unwrap_or(&presets::presets()[7]);
-        let preset_k = [preset.calib.k[0] as f32, preset.calib.k[1] as f32,
-                        preset.calib.k[2] as f32, preset.calib.k[3] as f32];
-        let mk = |on: bool, fov: f32, cxn: f32, cyn: f32, k: [f32; 4], k5: f32, p: [f32; 2]| {
-            on.then(|| Self {
-                fov_deg: fov, cx_norm: cxn, cy_norm: cyn,
-                k: if k.iter().any(|c| c.abs() > 1e-9) { k } else { preset_k },
-                k5, p,
-            })
-        };
-        [
-            mk(cfg.fisheye_override_left, cfg.fisheye_fov_deg_left,
-               cfg.fisheye_cx_norm_left, cfg.fisheye_cy_norm_left,
-               cfg.fisheye_k_left, cfg.fisheye_k5_left, cfg.fisheye_p_left),
-            mk(cfg.fisheye_override_right, cfg.fisheye_fov_deg_right,
-               cfg.fisheye_cx_norm_right, cfg.fisheye_cy_norm_right,
-               cfg.fisheye_k_right, cfg.fisheye_k5_right, cfg.fisheye_p_right),
-        ]
     }
 }
 
 /// Progress callback: `(stage, fraction 0..1)`.
 pub type StillProgress<'a> = &'a (dyn Fn(&str, f32) + Sync);
 
-/// The per-eye calibration for the still in its own 7760² half-frame.
+/// The still's two factory lens records as the lens resolver takes them
+/// ([`crate::lens_model::resolve_lens_pair`]), for halves of `w × h`: the
+/// size being projected (an export's whole halves, a preview's binned ones).
+/// Lens B is the left half and lens A the right: the resolver's convention,
+/// where the left eye reads lens B and the user's swap exchanges the two,
+/// as it exchanges the halves. Lens records only, no orientations: nothing
+/// can take it for a stream to stabilize.
 ///
-/// The lens strings describe a 15488×7744 frame; the still is two 7760²
-/// halves with the 7744 window placed at offset 0 (trailer field 27:
-/// `src 7744² → dst 7760², offset 0`). `stream_lens_calib` applies the same
+/// An Insta360 still: the lens strings describe a 15488×7744 frame, and the
+/// still is two 7760² halves with the 7744 window placed at offset 0
+/// (trailer field 27: `src 7744² → dst 7760², offset 0`; the default here
+/// when the trailer omits it). `stream_lens_calib` applies the same
 /// `(src − dst)/2 + offset` rule that was verified against Insta360 Studio
-/// for video, at scale 1 (no binning for stills).
-pub fn still_eye_calib(still: &X6Still, half: Half) -> Result<FisheyeCalib> {
-    let half_w = still.width / 2;
-    let half_h = still.height;
-    // Kandao QooCam: the DNG is the lens record's canvas — the
-    // Kannala-Brandt entry of this half at scale 1 (`k5 = p = 0`).
-    if let Some(k) = &still.kandao {
-        let idx = match half { Half::Left => 0u8, Half::Right => 1u8 };
-        let lens = k.lenses.iter().find(|l| l.index == idx)
-            .ok_or_else(|| Error::Ffmpeg(format!("QooCam DNG: no lens record for lens {idx}")))?;
-        let c = crate::kandao_imu::stream_lens_calib(lens, half_w, half_h);
-        let k4 = [c.k1.unwrap_or(0.0), c.k2.unwrap_or(0.0), c.k3.unwrap_or(0.0), c.k4.unwrap_or(0.0)];
-        return Ok(FisheyeCalib::new_pure_kb(
-            c.fx.unwrap_or(1.0), c.fy.unwrap_or(1.0),
-            c.cx.unwrap_or(half_w as f32 * 0.5), c.cy.unwrap_or(half_h as f32 * 0.5),
-            k4, half_w as f32, half_h as f32,
-        ));
-    }
-    let entry = still
-        .lenses
-        .get(match half { Half::Left => 0, Half::Right => 1 })
-        .ok_or_else(|| Error::Ffmpeg("DNG: fewer than two lens calibrations".into()))?;
-    let crop = still.crop.unwrap_or(InsvWindowCrop {
-        src_w: still.calib_frame.1, src_h: still.calib_frame.1,
-        dst_w: half_w, dst_h: half_h, offset_x: 0, offset_y: 0,
-    });
-    let lens = insv_imu::stream_lens_calib(
-        entry, &vr180_fisheye::InsvStreamGeometry::scaled_window(&crop, half_w, half_h), half_w, half_h);
-    let omni = lens.omni.ok_or_else(|| Error::Ffmpeg("DNG: lens calibration has no UCM model".into()))?;
-    let cx = lens.cx.unwrap_or(half_w as f32 * 0.5);
-    let cy = lens.cy.unwrap_or(half_h as f32 * 0.5);
-    Ok(FisheyeCalib::new_omni(
-        omni.fx, omni.fy, cx, cy, omni.xi, omni.radial, omni.tangential, omni.prism,
-        half_w as f32, half_h as f32,
-    ))
-}
-
-/// The calibration the projection kernels get for one OUTPUT eye: the
-/// factory model (or the user's Override), then shaped for the output
-/// projection exactly as `fisheye_export::resolve_fisheye_calib` shapes it
-/// for video — the fisheye target's output half-FOV, the reframed
-/// viewport's ray generator. `eye_w × eye_h` is the output eye frame.
-pub fn still_output_calib(
-    still: &X6Still,
-    half: Half,
-    ov: Option<&StillLensOverride>,
-    projection: FisheyeExportProjection,
-    eye_w: u32,
-    eye_h: u32,
-) -> Result<FisheyeCalib> {
-    let calib = match ov {
-        None => still_eye_calib(still, half)?,
-        Some(o) => {
-            let (w, h) = ((still.width / 2) as f32, still.height as f32);
-            // Same formulas as the video resolvers' Override branch.
-            let half_fov = o.fov_deg.max(1.0).to_radians() * 0.5;
-            let fx = w / (2.0 * half_fov);
-            let mut c = FisheyeCalib::new_pure_kb(fx, fx, o.cx_norm * w, o.cy_norm * h, o.k, w, h);
-            c.k5 = o.k5;
-            c.p1 = o.p[0];
-            c.p2 = o.p[1];
-            c
+/// for video, and its stream scale takes the model to `w × h` (1 for the
+/// whole half, ½ for a 2×2-binned preview). A QooCam still: the DNG is the
+/// lens record's canvas, one half per lens, and the Kannala-Brandt record
+/// of each is scaled to `w × h`.
+pub fn still_lens_carrier(still: &X6Still, w: u32, h: u32) -> Result<vr180_fisheye::DjiOsvImu> {
+    let (left, right) = if let Some(k) = &still.kandao {
+        // `lens_pair` is (lens 1, lens 0); left = lens 0, right = lens 1.
+        let (a, b) = crate::kandao_imu::lens_pair(&k.lenses, w, h);
+        (b, a)
+    } else {
+        if still.lenses.len() < 2 {
+            return Err(Error::Ffmpeg("DNG: fewer than two lens calibrations".into()));
         }
+        let crop = still.crop.unwrap_or(InsvWindowCrop {
+            src_w: still.calib_frame.1, src_h: still.calib_frame.1,
+            dst_w: still.width / 2, dst_h: still.height, offset_x: 0, offset_y: 0,
+        });
+        let geom = vr180_fisheye::InsvStreamGeometry::scaled_window(&crop, w, h);
+        let lens = |i: usize| insv_imu::stream_lens_calib(&still.lenses[i], &geom, w, h);
+        (lens(0), lens(1))
     };
-    Ok(match projection {
-        FisheyeExportProjection::HalfEquirect => calib,
-        FisheyeExportProjection::Fisheye =>
-            calib.with_output_hfov((FISHEYE_OUT_FULL_FOV_DEG * 0.5).to_radians()),
-        FisheyeExportProjection::Reframe { hfov_deg, defish } =>
-            calib.with_reframe(hfov_deg, defish, eye_w as f32 / eye_h.max(1) as f32),
-    })
+    Ok(vr180_fisheye::DjiOsvImu { lens_a: right, lens_b: left, ..Default::default() })
 }
 
 /// Per-eye output rotations for a still: no stabilization (identity),
@@ -511,6 +449,11 @@ pub fn export_still(device: Arc<Device>, cfg: &StillExportConfig, progress: Stil
         Some(g)
     } else { None };
 
+    // Each output eye's lens: the still's own records, the preset or the
+    // user's Override, shaped for the output, from the resolver every
+    // preview and export asks.
+    let carrier = still_lens_carrier(&still, half_w, half_h)?;
+    let (calib_l, calib_r) = crate::lens_model::resolve_lens_pair(&cfg.lens_request(), half_w, half_h, Some(&carrier));
     // Eye order: left half → left eye unless swapped.
     let order = if cfg.swap_eyes { [Half::Right, Half::Left] } else { [Half::Left, Half::Right] };
     let mut eye_tex: Vec<wgpu::Texture> = Vec::with_capacity(2);
@@ -532,8 +475,7 @@ pub fn export_still(device: Arc<Device>, cfg: &StillExportConfig, progress: Stil
         };
         drop(eye);
         progress(&format!("Projecting {label} eye"), 0.25 + 0.3 * i as f32);
-        let calib = still_output_calib(&still, *half, cfg.lens_override[i].as_ref(), cfg.projection, cfg.eye_w, cfg.eye_h)?;
-        let rot = if i == 0 { rot_l } else { rot_r };
+        let (calib, rot) = if i == 0 { (calib_l, rot_l) } else { (calib_r, rot_r) };
         eye_tex.push(project_eye(&device, &rgba, half_w, half_h, cfg.eye_w, cfg.eye_h, rot, calib, cfg.projection)?);
     }
     // The colour stack: baked into the developed outputs (same 16-bit GPU
@@ -597,6 +539,155 @@ mod tests {
             as_shot_neutral: [0.4599609375, 1.0, 0.537109375],
             baseline_exposure: 2.6,
         }
+    }
+
+    /// A still of two lens halves with made-up lens records and nothing else.
+    fn made_up_still(kandao: bool) -> X6Still {
+        use vr180_fisheye::insta360::InsvLensCalib;
+        use vr180_fisheye::kandao::{KandaoLens, KandaoStillMeta};
+        let lens = |cx: f32, cy: f32, fx: f32, second: bool| InsvLensCalib {
+            xi: 2.455430, fx, fy: fx - 1.5, cx, cy, yaw_deg: 0.0, pitch_deg: 0.0, roll_deg: 89.5,
+            extra: [0.0, 0.0, if second { -0.033 } else { 0.0 }],
+            radial: [1.2, 0.4, -0.15, 0.03],
+            tail: [0.001, 1e-4, -2e-4, 3e-5, -1e-5, 2e-4, -1e-4, 5e-5, -3e-5],
+            sensor_w: 15488, sensor_h: 7744, tag: 193,
+        };
+        let qoocam = |index: u8, cx: f32, cy: f32, focal: f32| KandaoLens {
+            index, canvas_w: 13888, canvas_h: 6944, focal, cx, cy, k: [-0.0113, 0.0019, -0.0036, 0.0002],
+            rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], translation: [0.0; 3],
+        };
+        let (width, height) = if kandao { (13888, 6944) } else { (15520, 7760) };
+        X6Still {
+            width, height, bayer: Vec::new(), cfa: [1, 2, 0, 1],
+            color: x6dng::DngColor {
+                color_matrix1: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], calibration_illuminant1: 21,
+                as_shot_neutral: [1.0; 3], baseline_exposure: 0.0, white_level: 16383, black_level: [0.0; 4],
+                profile_hue_sat_map_dims: None, profile_hue_sat_map_data1: None, profile_hue_sat_map_encoding: None,
+                baseline_noise: None, baseline_sharpness: None,
+            },
+            exif: Default::default(), gain_maps: Vec::new(),
+            lenses: if kandao { Vec::new() } else { vec![lens(3870.5, 3880.25, 7540.0, false), lens(7744.0 + 3890.25, 3861.75, 7552.0, true)] },
+            calib_frame: if kandao { (0, 0) } else { (15488, 7744) },
+            crop: None, rolling_shutter_ms: None, capture_time_us: None, orientation: None, imu: Vec::new(),
+            serial: None, firmware: None, dimension: None, record_ids: Vec::new(),
+            kandao: kandao.then(|| KandaoStillMeta {
+                lenses: vec![qoocam(0, 3460.5, 3480.25, 2142.0), qoocam(1, 6944.0 + 3490.75, 3465.5, 2139.5)],
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// A still export of that still with nothing set.
+    fn export_of(kandao: bool) -> StillExportConfig {
+        let off = EyeLensOverride { on: false, fov_deg: 195.0, cx_norm: 0.5, cy_norm: 0.5, k: [0.0; 4], k5: 0.0, p: [0.0; 2] };
+        StillExportConfig {
+            source_path: PathBuf::new(),
+            source_kind: if kandao { SourceKind::KandaoDng } else { SourceKind::Insta360Dng },
+            output_path: PathBuf::new(), format: StillFormat::Png16, eye_w: 4096, eye_h: 4096,
+            view_adjust: ViewAdjust::IDENTITY, swap_eyes: false, develop: DevelopParams::default(),
+            color_stack: ColorStackPlan::default(), projection: FisheyeExportProjection::HalfEquirect,
+            lens_preset: String::new(), lens_override: [off, off],
+        }
+    }
+
+    /// The two output eyes' lens models of an export of the made-up still.
+    fn lenses_of(cfg: &StillExportConfig) -> (FisheyeCalib, FisheyeCalib) {
+        let still = made_up_still(cfg.source_kind == SourceKind::KandaoDng);
+        let (w, h) = (still.width / 2, still.height);
+        crate::lens_model::resolve_lens_pair(&cfg.lens_request(), w, h, Some(&still_lens_carrier(&still, w, h).unwrap()))
+    }
+
+    /// The numbers the export's own lens code gave for these stills before it
+    /// asked the resolver: each half's factory model in its 7760² (6944²)
+    /// frame, the Override's lens, and what each output puts on them.
+    #[test]
+    fn a_stills_lens_is_the_resolvers_and_the_same_as_before() {
+        let lens = |c: &FisheyeCalib| (c.fx, c.fy, c.cx, c.cy, c.xi, c.k, c.k5, [c.p1, c.p2]);
+        let frame = |c: &FisheyeCalib| (c.src_w, c.src_h, c.r_max, c.theta_max, c.theta_trans);
+        let view = |c: &FisheyeCalib| (c.output_hfov_rad, c.proj_mode, c.defish_k, c.edge_x, c.edge_y);
+        // An Insta360 still: each half's factory model, the window's 8 px in the principal point.
+        let cfg = export_of(false);
+        let (l, r) = lenses_of(&cfg);
+        assert_eq!(lens(&l), (7540.0, 7538.5, 3878.5, 3888.25, 2.45543, [1.2, 0.4, -0.15, 0.03], 0.001, [0.0, 0.0]));
+        assert_eq!(lens(&r), (7552.0, 7550.5, 3898.25, 3869.75, 2.45543, [1.2, 0.4, -0.15, 0.03], 0.001, [0.0, 0.0]));
+        assert_eq!((l.tangential, l.prism), ([0.0001, -0.0002, 3e-5, -1e-5], [0.0002, 5e-5, -0.0001, -3e-5]));
+        assert_eq!(frame(&l), (7760.0, 7760.0, 3888.25, 1.6614316, 1.7614316));
+        assert_eq!(frame(&r), (7760.0, 7760.0, 3898.25, 1.6635768, 1.7635769));
+        assert_eq!((view(&l), view(&r)), ((1.5707964, 0.0, 1.0, 0.0, 0.0), (1.5707964, 0.0, 1.0, 0.0, 0.0)));
+        // No frame of a still is a crop of the image circle: nothing is masked.
+        assert_eq!((l.frame_mask, r.frame_mask), (0.0, 0.0));
+        // The swap exchanges the halves, and each lens goes with its half.
+        let (sl, sr) = lenses_of(&StillExportConfig { swap_eyes: true, ..cfg.clone() });
+        assert_eq!((lens(&sl), lens(&sr)), (lens(&r), lens(&l)));
+        // The outputs: the disc's half field of view, a reframed viewport's shape from the frame asked for.
+        let (dl, dr) = lenses_of(&StillExportConfig { projection: FisheyeExportProjection::Fisheye, ..cfg.clone() });
+        assert_eq!((view(&dl), view(&dr)), ((1.701696, 0.0, 1.0, 0.0, 0.0), (1.701696, 0.0, 1.0, 0.0, 0.0)));
+        assert_eq!((lens(&dl), lens(&dr)), (lens(&l), lens(&r)));
+        let reframed = StillExportConfig { projection: FisheyeExportProjection::Reframe { hfov_deg: 100.0, defish: 0.25 }, eye_w: 1920, eye_h: 1080, ..cfg.clone() };
+        let (fl, fr) = lenses_of(&reframed);
+        assert_eq!((view(&fl), view(&fr)), ((1.5707964, 1.0, 1.3333334, 1.0231026, 0.57549524), (1.5707964, 1.0, 1.3333334, 1.0231026, 0.57549524)));
+        assert_eq!((lens(&fl), lens(&fr)), (lens(&l), lens(&r)));
+        // An Override is that OUTPUT eye's lens, whichever half it shows; the other eye keeps its factory model.
+        let manual = EyeLensOverride { on: true, fov_deg: 187.25, cx_norm: 0.4873, cy_norm: 0.5122, k: [0.0312, -0.0127, 0.0041, -0.0009], k5: 0.00021, p: [0.0006, -0.0004] };
+        let overridden = (2374.4473, 2374.4473, 3781.448, 3974.6719, 0.0, [0.0312, -0.0127, 0.0041, -0.0009], 0.00021, [0.0006, -0.0004]);
+        for swap in [false, true] {
+            let (ol, or) = lenses_of(&StillExportConfig { lens_override: [manual, cfg.lens_override[1]], swap_eyes: swap, ..cfg.clone() });
+            assert_eq!(lens(&ol), overridden, "swap {swap}");
+            assert_eq!(frame(&ol), (7760.0, 7760.0, 3978.552, 1.6755698, 1.7755698));
+            assert_eq!(lens(&or), if swap { lens(&l) } else { lens(&r) }, "swap {swap}");
+        }
+        // Coefficients left at zero are the camera preset's: the still's own camera, or the one named.
+        let preset_k = |name: &str| vr180_fisheye::presets::find(name).unwrap().calib.k.map(|k| k as f32);
+        let blank = EyeLensOverride { k: [0.0; 4], ..manual };
+        let (zl, _) = lenses_of(&StillExportConfig { lens_override: [blank, cfg.lens_override[1]], ..cfg.clone() });
+        assert_eq!(zl.k, preset_k("Insta360 X6"));
+        let (nl, _) = lenses_of(&StillExportConfig { lens_override: [blank, cfg.lens_override[1]], lens_preset: "DJI Osmo 360".into(), ..cfg.clone() });
+        assert_eq!(nl.k, preset_k("DJI Osmo 360"));
+        assert_ne!(preset_k("Insta360 X6"), preset_k("DJI Osmo 360"));
+
+        // A QooCam still: each half's Kannala-Brandt record.
+        let cfg = export_of(true);
+        let (l, r) = lenses_of(&cfg);
+        assert_eq!(lens(&l), (2142.0, 2142.0, 3460.5, 3480.25, 0.0, [-0.0113, 0.0019, -0.0036, 0.0002], 0.0, [0.0, 0.0]));
+        assert_eq!(lens(&r), (2139.5, 2139.5, 3490.75, 3465.5, 0.0, [-0.0113, 0.0019, -0.0036, 0.0002], 0.0, [0.0, 0.0]));
+        assert_eq!(frame(&l), (6944.0, 6944.0, 3483.5, 1.6262839, 1.7262839));
+        assert_eq!(frame(&r), (6944.0, 6944.0, 3490.75, 1.6315728, 1.7315729));
+        let (ol, or) = lenses_of(&StillExportConfig { lens_override: [manual, cfg.lens_override[1]], ..cfg.clone() });
+        assert_eq!(lens(&ol), (2124.763, 2124.763, 3383.8113, 3556.7168, 0.0, [0.0312, -0.0127, 0.0041, -0.0009], 0.00021, [0.0006, -0.0004]));
+        assert_eq!(lens(&or), lens(&r));
+        let (zl, _) = lenses_of(&StillExportConfig { lens_override: [blank, cfg.lens_override[1]], ..cfg.clone() });
+        assert_eq!(zl.k, preset_k(crate::kandao_imu::KANDAO_PRESET_NAME));
+    }
+
+    /// The carrier at another size is the same lens scaled: what a preview
+    /// of binned halves is drawn through.
+    #[test]
+    fn a_stills_lens_records_scale_with_the_frame_they_are_asked_for() {
+        let still = made_up_still(false);
+        let whole = still_lens_carrier(&still, 7760, 7760).unwrap();
+        let binned = still_lens_carrier(&still, 3880, 3880).unwrap();
+        // Lens B is the left half, lens A the right.
+        assert_eq!((whole.lens_b.cx, whole.lens_b.cy, whole.lens_a.cx, whole.lens_a.cy), (Some(3878.5), Some(3888.25), Some(3898.25), Some(3869.75)));
+        assert_eq!((binned.lens_b.cx, binned.lens_b.cy, binned.lens_a.cx, binned.lens_a.cy), (Some(1939.25), Some(1944.125), Some(1949.125), Some(1934.875)));
+        let (w, b) = (whole.lens_b.omni.unwrap(), binned.lens_b.omni.unwrap());
+        assert_eq!((w.fx, w.fy, b.fx, b.fy, b.xi, b.radial), (7540.0, 7538.5, 3770.0, 3769.25, w.xi, w.radial));
+        assert_eq!((whole.lens_b.width, binned.lens_b.width, binned.lens_a.height), (Some(7760.0), Some(3880.0), Some(3880.0)));
+        assert!(!whole.lens_a.frame_crop && !whole.lens_b.frame_crop && whole.frame_quats.is_empty());
+        // The trailer's own window, when the file has one, in place of the default.
+        let mut shifted = made_up_still(false);
+        shifted.crop = Some(InsvWindowCrop { src_w: 7744, src_h: 7744, dst_w: 7760, dst_h: 7760, offset_x: 6, offset_y: -4 });
+        let moved = still_lens_carrier(&shifted, 7760, 7760).unwrap();
+        assert_eq!((moved.lens_b.cx, moved.lens_b.cy), (Some(3872.5), Some(3892.25)));
+        // One lens record is not a pair.
+        let mut one = made_up_still(false);
+        one.lenses.truncate(1);
+        assert!(still_lens_carrier(&one, 7760, 7760).is_err());
+        // A QooCam still: lens 0 is the left half.
+        let qoocam = made_up_still(true);
+        let (whole, binned) = (still_lens_carrier(&qoocam, 6944, 6944).unwrap(), still_lens_carrier(&qoocam, 3472, 3472).unwrap());
+        assert_eq!((whole.lens_b.fx, whole.lens_b.cx, whole.lens_a.fx, whole.lens_a.cx), (Some(2142.0), Some(3460.5), Some(2139.5), Some(3490.75)));
+        assert_eq!((binned.lens_b.fx, binned.lens_b.cx, binned.lens_b.cy), (Some(1071.0), Some(1730.25), Some(1740.125)));
+        assert!(whole.lens_b.omni.is_none());
     }
 
     #[test]

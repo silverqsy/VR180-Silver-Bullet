@@ -5907,6 +5907,48 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       file's end, places without lengths). Windows: not compiled there;
       nothing in it is gated by platform, and enhanced pictures are not
       read there.
+60. **A photo's lens from the one resolver (2026-11-30, Mac; UNRELEASED;
+    no picture changes).** The lens of a still was worked out in three
+    places. The preview asked `lens_model::resolve_lens_pair` like every
+    clip, with a carrier of the still's lens records built in
+    `decoder.rs` (`still_lens_calibs`). The export had its own code in
+    `still_export.rs` (`still_eye_calib`, `still_output_calib`,
+    `StillLensOverride::from_export_cfg`): the window rule of the lens
+    records again, the Override's formulas and its preset rule again,
+    what each output puts on the model again. They agreed because they
+    were written alike.
+    - **Now.** `still_export::still_lens_carrier(still, w, h)` is the one
+      builder of a still's lens records at a frame size (lens B = the left
+      half, lens A = the right; an error for fewer than two Insta360
+      records). The preview calls it for the binned and the native
+      halves, the export for the whole halves. `StillExportConfig` carries
+      `source_kind`, `lens_preset` and `lens_override: [EyeLensOverride;
+      2]` (the app fills them from the export configuration's own
+      `lens_request()`), and `StillExportConfig::lens_request()` is what
+      the resolver is asked: the disc for the fisheye output (a still has
+      no lens frame) and no mask (a still's frame is no crop of the image
+      circle). The three functions, the type and the preview's builder
+      are gone.
+    - **One difference, in a file not seen:** a QooCam still whose two
+      lens records do not carry the indices 0 and 1 was an error in the
+      export. It now exports as the preview draws it: the records by
+      their place, or the generic profile with a warning.
+    - **Proof.** Before anything moved, on three X6 stills and a QooCam
+      still: the export's own code against the resolver for 2688 settings
+      a still (four outputs, four frame shapes, the swap, six preset
+      names, a mask, seven Override pairs), every field of both eyes'
+      models the same. After: 16 exports (PNG, JPEG and linear DNG; both
+      cameras; half-equirect, disc, reframed square and 16:9; the swap;
+      Overrides with and without coefficients; another preset; graded)
+      write the 20 files written before, byte for byte, and ten preview
+      lines of the two stills (half-equirect, disc, reframed from the
+      native halves, anaglyph) are the lines drawn before. Debug builds
+      on both sides.
+    - **Tests.** pipeline 320 (two new: the numbers the export's own code
+      gave for made-up stills of both cameras, held against the resolver;
+      the carrier at the whole and at the binned size, a shifted window,
+      one record alone). Windows: not compiled there; nothing in it is
+      gated by platform.
 
 27. **2.5.5 release (2026-11-07, Mac) — PUBLISHED: tag `v2.5.5` @ `90f11b7`
    (`gh release edit v2.5.5 --draft=false --latest`; assets = DMG + mac app
