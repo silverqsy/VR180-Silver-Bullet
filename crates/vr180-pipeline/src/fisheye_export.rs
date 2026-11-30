@@ -2337,6 +2337,67 @@ enum FrameSink {
     Readback,
 }
 
+/// What a loop that reads its frames back hands the encoder: the planes the
+/// GPU composed, for an encoder that takes planes (P010 for a hardware
+/// H.265 encoder, P210 for ProRes), or the packed 16-bit frame, with the
+/// alpha of the GPU's texture taken out (RGB48) or left in (RGBA64).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum PlaneFeed { Rgb48, Rgba64, P010, P210 }
+
+/// A frame's graded eyes composed in `feed`'s layout and read back, with the
+/// time the compose took and the time the readback took (the first read of a
+/// frame waits for its GPU work).
+///
+/// Planes are video range, as the encoder tags the stream: 4:2:0 for HEVC,
+/// 4:2:2 (full vertical chroma) for ProRes. A packed frame is both eyes side
+/// by side, or the one eye itself (`mono`: such a frame has no plane
+/// compose, so its feed is a packed one).
+#[allow(clippy::too_many_arguments)]
+fn read_back_composed(
+    pipeline: &Device,
+    left: &wgpu::Texture,
+    right: &wgpu::Texture,
+    eye_w: u32,
+    eye_h: u32,
+    sbs_w: u32,
+    sbs_h: u32,
+    mono: bool,
+    feed: PlaneFeed,
+) -> Result<(crate::encode::PlaneFrame, std::time::Duration, std::time::Duration)> {
+    use crate::encode::PlaneFrame;
+    let g0 = std::time::Instant::now();
+    Ok(match feed {
+        PlaneFeed::P010 | PlaneFeed::P210 => {
+            let p210 = feed == PlaneFeed::P210;
+            let (y_tex, uv_tex) = if p210 {
+                pipeline.compose_sbs_to_p210_textures(left, right, eye_w, eye_h, false)?
+            } else {
+                pipeline.compose_sbs_to_p010_textures(left, right, eye_w, eye_h, false)?
+            };
+            let gpu = g0.elapsed();
+            let r0 = std::time::Instant::now();
+            let y = pipeline.read_texture_planar(&y_tex, sbs_w, sbs_h, 2)?;
+            let uv = pipeline.read_texture_planar(&uv_tex, sbs_w / 2, if p210 { sbs_h } else { sbs_h / 2 }, 4)?;
+            (if p210 { PlaneFrame::P210 { y, uv } } else { PlaneFrame::P010 { y, uv } }, gpu, r0.elapsed())
+        }
+        PlaneFeed::Rgb48 | PlaneFeed::Rgba64 => {
+            let composed;
+            let sbs_tex_16 = if mono { left } else {
+                composed = pipeline.compose_sbs_textures_16(left, right, eye_w, eye_h)?;
+                &composed
+            };
+            let gpu = g0.elapsed();
+            let r0 = std::time::Instant::now();
+            let frame = if feed == PlaneFeed::Rgb48 {
+                PlaneFrame::Rgb48(pipeline.read_texture_rgb48(sbs_tex_16, sbs_w, sbs_h)?)
+            } else {
+                PlaneFrame::Rgba64(pipeline.read_texture_rgba64(sbs_tex_16, sbs_w, sbs_h)?)
+            };
+            (frame, gpu, r0.elapsed())
+        }
+    })
+}
+
 /// One decoded frame of a fisheye source, however its eyes are held.
 trait EyeFrame {
     fn pts_s(&self) -> f64;
@@ -2467,20 +2528,85 @@ impl EyeFrame for crate::fisheye_decode::ZcMacFrame {
     }
 }
 
-/// The Windows zero-copy decoders: D3D11 hardware decode on a thread of its
-/// own (the decode of a frame overlaps the GPU work and the readback of the
-/// one before), each eye a shared texture already converted to 16-bit RGB at
-/// the source's own size, imported into wgpu when the frame is projected. A
-/// camera's two-stream file (`.osv`, `.insv`, a chain of them) or one stream
-/// with both eyes (a side-by-side or stacked file).
+/// A zero-copy decoder on a thread of its own (D3D11 alone, never wgpu), up
+/// to three frames ahead of the loop (each holds its shared textures): the
+/// decode of a frame overlaps the GPU work and the readback of the one
+/// before.
+#[cfg(target_os = "windows")]
+struct DecodeAhead<T> {
+    rx: Option<std::sync::mpsc::Receiver<T>>,
+    handle: Option<std::thread::JoinHandle<Result<()>>>,
+    cancel: Arc<AtomicBool>,
+}
+
+#[cfg(target_os = "windows")]
+impl<T: Send + 'static> DecodeAhead<T> {
+    /// `next` is the decoder: the next frame, `None` at the stream's end.
+    fn start(mut next: impl FnMut() -> Result<Option<T>> + Send + 'static, cancel: Arc<AtomicBool>) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel(3);
+        let stop = Arc::clone(&cancel);
+        let handle = std::thread::spawn(move || -> Result<()> {
+            loop {
+                if stop.load(Ordering::SeqCst) { break; }
+                match next() {
+                    Ok(Some(frame)) => { if tx.send(frame).is_err() { break; } }
+                    Ok(None) => break,
+                    // A decode failure mid-stream must FAIL the export:
+                    // ending here as if the stream had would write a short
+                    // file and report success.
+                    Err(e) => {
+                        tracing::warn!("zc export: decode worker: {e}");
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(())
+        });
+        Self { rx: Some(rx), handle: Some(handle), cancel }
+    }
+
+    /// The next frame; `None` once the thread is done: the stream's end or
+    /// a stop. A decode failure is an error.
+    fn recv(&mut self) -> Result<Option<T>> {
+        if let Some(Ok(frame)) = self.rx.as_ref().map(|rx| rx.recv()) {
+            return Ok(Some(frame));
+        }
+        drop(self.rx.take());
+        match self.handle.take().map(|handle| handle.join()) {
+            Some(Ok(Ok(()))) | None => Ok(None),
+            // A user's stop is not a failure: the part written is kept.
+            Some(Ok(Err(e))) if self.cancel.load(Ordering::SeqCst) => {
+                tracing::info!("zc export: cancelled; decode also reported: {e}");
+                Ok(None)
+            }
+            Some(Ok(Err(e))) => Err(e),
+            Some(Err(_)) => Err(Error::Ffmpeg("zc export: decode thread panicked".into())),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl<T> Drop for DecodeAhead<T> {
+    /// The export stopped ahead of the stream's end (its out point, a stop,
+    /// an error): the decoder's thread is let go of and waited for.
+    fn drop(&mut self) {
+        drop(self.rx.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// The Windows zero-copy decoders ([`DecodeAhead`]): each eye a shared
+/// texture already converted to 16-bit RGB at the source's own size,
+/// imported into wgpu when the frame is projected. A camera's two-stream
+/// file (`.osv`, `.insv`, a chain of them) or one stream with both eyes (a
+/// side-by-side or stacked file).
 #[cfg(target_os = "windows")]
 struct D3d11Feed {
     /// The decoder, until its thread starts at the first pull.
     source: Option<crate::fisheye_decode::ZcFisheyeSource>,
-    decode: Option<(
-        std::sync::mpsc::Receiver<crate::fisheye_decode::ZcFisheyeFrame>,
-        std::thread::JoinHandle<Result<()>>,
-    )>,
+    ahead: Option<DecodeAhead<crate::fisheye_decode::ZcFisheyeFrame>>,
     dims: (u32, u32),
     ctx: Arc<crate::interop_windows::VulkanImportCtx>,
     cancel: Arc<AtomicBool>,
@@ -2496,7 +2622,7 @@ impl D3d11Feed {
         let dims = source.eye_dims(); // the source's own size (the decoder was asked for no less)
         let (nw, nh) = source.native_dims();
         tracing::info!("fisheye_export (zero-copy): eyes of {}x{} (native {nw}x{nh})", dims.0, dims.1);
-        Self { source: Some(source), decode: None, dims, ctx: Arc::new(ctx), cancel }
+        Self { source: Some(source), ahead: None, dims, ctx: Arc::new(ctx), cancel }
     }
 }
 
@@ -2515,61 +2641,15 @@ impl FrameFeed for D3d11Feed {
     }
 
     fn pull(&mut self, _pipeline: &Device) -> Result<Option<D3d11Frame>> {
-        if self.decode.is_none() {
-            // The decoder's thread: D3D11 alone, never wgpu. Three frames
-            // ahead at most (each holds its shared textures).
+        if self.ahead.is_none() {
             let Some(mut source) = self.source.take() else { return Ok(None) };
-            let (tx, rx) = std::sync::mpsc::sync_channel(3);
-            let cancel = Arc::clone(&self.cancel);
-            let handle = std::thread::spawn(move || -> Result<()> {
-                loop {
-                    if cancel.load(Ordering::SeqCst) { break; }
-                    match source.next() {
-                        Ok(Some(frame)) => { if tx.send(frame).is_err() { break; } }
-                        Ok(None) => break,
-                        // A decode failure mid-stream must FAIL the export:
-                        // ending here as if the stream had would write a
-                        // short file and report success.
-                        Err(e) => {
-                            tracing::warn!("zc export: decode worker: {e}");
-                            return Err(e);
-                        }
-                    }
-                }
-                Ok(())
-            });
-            self.decode = Some((rx, handle));
+            self.ahead = Some(DecodeAhead::start(move || source.next(), Arc::clone(&self.cancel)));
         }
-        let received = self.decode.as_ref().map(|(rx, _)| rx.recv());
-        match received {
-            Some(Ok(shared)) => Ok(Some(D3d11Frame { shared, ctx: Arc::clone(&self.ctx), imported: Default::default() })),
-            // The thread is done: the stream's end, a stop, or a failure.
-            _ => match self.decode.take().map(|(rx, handle)| { drop(rx); handle.join() }) {
-                Some(Ok(Ok(()))) | None => Ok(None),
-                // A user's stop is not a failure: the part written is kept.
-                Some(Ok(Err(e))) if self.cancel.load(Ordering::SeqCst) => {
-                    tracing::info!("zc export: cancelled; decode also reported: {e}");
-                    Ok(None)
-                }
-                Some(Ok(Err(e))) => Err(e),
-                Some(Err(_)) => Err(Error::Ffmpeg("zc export: decode thread panicked".into())),
-            },
-        }
+        let Some(ahead) = self.ahead.as_mut() else { return Ok(None) };
+        Ok(ahead.recv()?.map(|shared| D3d11Frame { shared, ctx: Arc::clone(&self.ctx), imported: Default::default() }))
     }
 
     fn wide_only(&self) -> bool { true }
-}
-
-#[cfg(target_os = "windows")]
-impl Drop for D3d11Feed {
-    /// The export stopped ahead of the stream's end (its out point, a stop,
-    /// an error): the decoder's thread is let go of and waited for.
-    fn drop(&mut self) {
-        if let Some((rx, handle)) = self.decode.take() {
-            drop(rx);
-            let _ = handle.join();
-        }
-    }
 }
 
 /// One decoded frame of [`D3d11Feed`]: its shared D3D11 textures, kept
@@ -2618,11 +2698,21 @@ impl EyeFrame for D3d11Frame {
     }
 }
 
+/// ProRes on Windows: FFmpeg's own Vulkan device (its GPU encoder's) is made
+/// NOW, before a decoder's thread loads the driver: made in the middle of an
+/// export it took 21 to 63 s, against 0.2 s on a quiet GPU. Nothing to do
+/// after a process's first export.
+#[cfg(target_os = "windows")]
+fn warm_prores_gpu_encoder(cfg: &FisheyeExportConfig, tag: &str) {
+    if cfg.encoder == EncoderBackend::ProResKs && std::env::var_os("VR180_NO_PRORES_VULKAN").is_none() {
+        let t0 = std::time::Instant::now();
+        let ok = crate::encode::warm_prores_vulkan();
+        tracing::info!("{tag}: prores_ks_vulkan warm = {ok} ({:?})", t0.elapsed());
+    }
+}
+
 /// [`open_portable_sink`] for the Windows zero-copy feed: the same encoders,
-/// fed by a readback. ProRes: FFmpeg's own Vulkan device (its GPU encoder's)
-/// is made NOW, before the decoder's thread loads the driver: made in the
-/// middle of an export it took 21 to 63 s, against 0.2 s on a quiet GPU.
-/// Nothing to do after a process's first export.
+/// fed by a readback.
 #[cfg(target_os = "windows")]
 fn open_d3d11_sink(
     cfg: &FisheyeExportConfig,
@@ -2631,11 +2721,7 @@ fn open_d3d11_sink(
     sbs_h: u32,
     readout_s: Option<f32>,
 ) -> Result<(ExportEncoder, FrameSink)> {
-    if cfg.encoder == EncoderBackend::ProResKs && std::env::var_os("VR180_NO_PRORES_VULKAN").is_none() {
-        let t0 = std::time::Instant::now();
-        let ok = crate::encode::warm_prores_vulkan();
-        tracing::info!("fisheye_export (zero-copy): prores_ks_vulkan warm = {ok} ({:?})", t0.elapsed());
-    }
+    warm_prores_gpu_encoder(cfg, "fisheye_export (zero-copy)");
     open_portable_sink(cfg, video_tmp, sbs_w, sbs_h, readout_s)
 }
 
@@ -2973,8 +3059,6 @@ fn run_fisheye_frames<F: FrameFeed>(
     // Mac's encoders take their frames as surfaces, and its software
     // fallbacks keep the route they were verified on. A single-eye frame
     // has no such compose and stays on RGB48.
-    #[derive(Clone, Copy, PartialEq, Debug)]
-    enum PlaneFeed { Rgb48, Rgba64, P010, P210 }
     // The packed frame of an encoder that takes no planes: RGB48, or behind
     // a feed of GPU-held frames (`wide_only`) the readback as it is, RGBA64
     // (taking the alpha out is a pass over 268 MB at 8192 × 4096, a tenth
@@ -3001,6 +3085,9 @@ fn run_fisheye_frames<F: FrameFeed>(
     if planes {
         tracing::info!("{tag}: encode input = {} planes composed on the GPU (no swscale), encoder {}",
             if plane_feed == PlaneFeed::P010 { "P010" } else { "P210" },
+            if encoder_threaded { "on its own thread" } else { "in line" });
+    } else if wide_only {
+        tracing::info!("{tag}: encode input = RGBA64 (swscale), encoder {}",
             if encoder_threaded { "on its own thread" } else { "in line" });
     }
     let mut encoder = if encoder_threaded {
@@ -3123,54 +3210,14 @@ fn run_fisheye_frames<F: FrameFeed>(
                 let (left, right) = crate::render::grade_eyes(
                     pipeline, &left, &right, cfg.eye_w, cfg.eye_h, &frame_plan, eye_match(), mono,
                 )?;
-                match plane_feed {
-                    PlaneFeed::P010 | PlaneFeed::P210 => {
-                        // Video range, as the encoder tags the stream. 4:2:0 for
-                        // HEVC, 4:2:2 (full vertical chroma) for ProRes.
-                        let p210 = plane_feed == PlaneFeed::P210;
-                        let (y_tex, uv_tex) = if p210 {
-                            pipeline.compose_sbs_to_p210_textures(&left, &right, cfg.eye_w, cfg.eye_h, false)?
-                        } else {
-                            pipeline.compose_sbs_to_p010_textures(&left, &right, cfg.eye_w, cfg.eye_h, false)?
-                        };
-                        t_gpu += g0.elapsed();
-                        let r0 = std::time::Instant::now();
-                        // The first readback waits for the frame's GPU work;
-                        // the second is the copy alone.
-                        let y = pipeline.read_texture_planar(&y_tex, sbs_w, sbs_h, 2)?;
-                        let uv = pipeline.read_texture_planar(&uv_tex, sbs_w / 2, if p210 { sbs_h } else { sbs_h / 2 }, 4)?;
-                        t_read += r0.elapsed();
-                        let e0 = std::time::Instant::now();
-                        let planes = if p210 { crate::encode::PlaneFrame::P210 { y, uv } } else { crate::encode::PlaneFrame::P010 { y, uv } };
-                        encoder.encode_planes(planes, fill.copies())?;
-                        t_encode += e0.elapsed();
-                    }
-                    PlaneFeed::Rgb48 => {
-                        // One eye is the frame itself; two are composed side by side.
-                        let sbs_tex_16 = if mono { left } else {
-                            pipeline.compose_sbs_textures_16(&left, &right, cfg.eye_w, cfg.eye_h)?
-                        };
-                        t_gpu += g0.elapsed();
-                        let r0 = std::time::Instant::now();
-                        let sbs_rgb48 = pipeline.read_texture_rgb48(&sbs_tex_16, sbs_w, sbs_h)?;
-                        t_read += r0.elapsed();
-                        let e0 = std::time::Instant::now();
-                        encoder.encode_planes(crate::encode::PlaneFrame::Rgb48(sbs_rgb48), fill.copies())?;
-                        t_encode += e0.elapsed();
-                    }
-                    PlaneFeed::Rgba64 => {
-                        let sbs_tex_16 = if mono { left } else {
-                            pipeline.compose_sbs_textures_16(&left, &right, cfg.eye_w, cfg.eye_h)?
-                        };
-                        t_gpu += g0.elapsed();
-                        let r0 = std::time::Instant::now();
-                        let sbs_rgba64 = pipeline.read_texture_rgba64(&sbs_tex_16, sbs_w, sbs_h)?;
-                        t_read += r0.elapsed();
-                        let e0 = std::time::Instant::now();
-                        encoder.encode_planes(crate::encode::PlaneFrame::Rgba64(sbs_rgba64), fill.copies())?;
-                        t_encode += e0.elapsed();
-                    }
-                }
+                t_gpu += g0.elapsed();
+                let (composed, gpu, read) = read_back_composed(
+                    pipeline, &left, &right, cfg.eye_w, cfg.eye_h, sbs_w, sbs_h, mono, plane_feed)?;
+                t_gpu += gpu;
+                t_read += read;
+                let e0 = std::time::Instant::now();
+                encoder.encode_planes(composed, fill.copies())?;
+                t_encode += e0.elapsed();
             }
             FrameSink::Readback => {
                 // 8-bit readback. The automatic eye-exposure offset runs on
@@ -3443,18 +3490,35 @@ fn export_eac_inner(
             );
             match (ctx, iter) {
                 (Some(ctx), Ok(iter)) => {
-                    if arms.cuda_tail {
+                    let done = if arms.cuda_tail {
                         tracing::info!("export_eac: GPU-RESIDENT NVENC(CUDA) path ENGAGED");
+                        export_eac_gpu_resident(
+                            Arc::clone(&pipeline), cfg.clone(), per_eye.clone(),
+                            (lens_l, lens_r),
+                            ctx, iter, &mut progress_cb, Arc::clone(&cancel),
+                        )
                     } else {
+                        // The same decode, assembly, projection and grade on
+                        // the GPU; the composed frame is read back for the
+                        // encoder, in the shared loop.
                         tracing::info!(
                             "export_eac: GPU-RESIDENT decode/project path ENGAGED \
                              ({:?} encode tail via readback feed)", cfg.encoder);
-                    }
-                    match export_eac_gpu_resident(
-                        Arc::clone(&pipeline), cfg.clone(), per_eye.clone(),
-                        (lens_l, lens_r),
-                        ctx, iter, arms.cuda_tail, &mut progress_cb, Arc::clone(&cancel),
-                    ) {
+                        let feed = D3d11EacFeed::new(iter, ctx, Arc::clone(&cancel), cfg.fps);
+                        run_eac_frames(
+                            &pipeline, &cfg, "export_eac (GPU-resident)", feed, &per_eye, (lens_l, lens_r),
+                            |video_tmp, sbs_w, sbs_h, _span| {
+                                warm_prores_gpu_encoder(&cfg, "export_eac (GPU-resident)");
+                                let encoder = open_h265_encoder(
+                                    video_tmp, sbs_w, sbs_h, cfg.fps, cfg.bitrate_kbps,
+                                    cfg.encoder, cfg.bit_depth, cfg.prores_profile,
+                                )?;
+                                Ok((encoder.into(), FrameSink::Readback))
+                            },
+                            &mut progress_cb, &cancel,
+                        )
+                    };
+                    match done {
                         Ok(()) => return Ok(()),
                         Err(e) => {
                             tracing::warn!(
@@ -3537,7 +3601,6 @@ trait EacFrame {
 
     /// Both eyes projected at 16 bits a channel, from a frame that holds
     /// more than 8; `None` from one that does not.
-    #[allow(dead_code)]
     fn project_16(&self, pipeline: &Device, job: &EacJob) -> Option<Result<(wgpu::Texture, wgpu::Texture)>>;
 }
 
@@ -3548,6 +3611,12 @@ trait EacFeed {
     fn feed_dims(&self) -> vr180_core::eac::Dims;
     fn feed_seek(&mut self, t_s: f64) -> Result<()>;
     fn pull(&mut self, pipeline: &Device) -> Result<Option<Self::Frame>>;
+
+    /// The frames are held on the GPU at 16 bits and are not projected at
+    /// 8: a readback of them is projected and graded at 16 bits whatever
+    /// the output's depth, the encoder narrows it, and the encoder runs on
+    /// a thread of its own as the decoder does.
+    fn wide_only(&self) -> bool { false }
 }
 
 /// The two lens crosses of a frame decoded to memory (packed RGB8), kept
@@ -3656,6 +3725,138 @@ impl EacFrame for crate::decode::ZeroCopyStreamPair {
     }
 }
 
+/// The Windows zero-copy decoders ([`DecodeAhead`]): each of the two
+/// streams a shared texture already converted to 16-bit RGB at its own size,
+/// imported into wgpu when the frame is projected. A chain of recordings
+/// too.
+///
+/// A seek of these decoders lands on the keyframe at or before its target.
+/// The frames from there up to the target are dropped on the decoder's
+/// thread, so the first frame handed over is the target's, as the loop
+/// (which counts frames from its in point) expects.
+#[cfg(target_os = "windows")]
+struct D3d11EacFeed {
+    /// The decoder, until its thread starts at the first pull.
+    source: Option<crate::fisheye_decode::SegmentedD3d11SharedStreamPairIter>,
+    ahead: Option<DecodeAhead<crate::fisheye_decode::SharedEacPair>>,
+    dims: vr180_core::eac::Dims,
+    ctx: Arc<crate::interop_windows::VulkanImportCtx>,
+    cancel: Arc<AtomicBool>,
+    /// Where the last seek was to: frames ahead of it are its run-in.
+    from_s: f64,
+    /// One frame's time.
+    dt: f64,
+}
+
+#[cfg(target_os = "windows")]
+impl D3d11EacFeed {
+    fn new(
+        source: crate::fisheye_decode::SegmentedD3d11SharedStreamPairIter,
+        ctx: crate::interop_windows::VulkanImportCtx,
+        cancel: Arc<AtomicBool>,
+        fps: f32,
+    ) -> Self {
+        let dims = source.dims();
+        let (nw, nh) = source.native_dims();
+        tracing::info!("export_eac (GPU-resident): EAC native {nw}x{nh} (cross_w={})", dims.cross_w());
+        Self {
+            source: Some(source), ahead: None, dims, ctx: Arc::new(ctx), cancel,
+            from_s: 0.0, dt: 1.0 / fps.max(1e-3) as f64,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl EacFeed for D3d11EacFeed {
+    type Frame = D3d11EacFrame;
+
+    fn feed_dims(&self) -> vr180_core::eac::Dims { self.dims }
+
+    /// Before the first frame: the decoder is still here.
+    fn feed_seek(&mut self, t_s: f64) -> Result<()> {
+        match self.source.as_mut() {
+            Some(source) => {
+                self.from_s = t_s;
+                source.seek(t_s)
+            }
+            None => Err(Error::Ffmpeg("zc export: a seek after the decoder's thread started".into())),
+        }
+    }
+
+    fn pull(&mut self, _pipeline: &Device) -> Result<Option<D3d11EacFrame>> {
+        if self.ahead.is_none() {
+            let Some(mut source) = self.source.take() else { return Ok(None) };
+            let first = self.from_s - 0.5 * self.dt;
+            self.ahead = Some(DecodeAhead::start(
+                move || loop {
+                    match source.next_pair()? {
+                        Some(pair) if pair.pts_s.is_finite() && pair.pts_s < first => continue,
+                        other => return Ok(other),
+                    }
+                },
+                Arc::clone(&self.cancel),
+            ));
+        }
+        let Some(ahead) = self.ahead.as_mut() else { return Ok(None) };
+        Ok(ahead.recv()?.map(|shared| D3d11EacFrame { shared, ctx: Arc::clone(&self.ctx), held: Default::default() }))
+    }
+
+    fn wide_only(&self) -> bool { true }
+}
+
+/// One decoded frame of [`D3d11EacFeed`]: its shared D3D11 textures, kept
+/// until every GPU read of them has completed (the loop lets a frame go
+/// after its readback).
+#[cfg(target_os = "windows")]
+struct D3d11EacFrame {
+    shared: crate::fisheye_decode::SharedEacPair,
+    ctx: Arc<crate::interop_windows::VulkanImportCtx>,
+    /// The wgpu textures over the shared ones and the two crosses, from
+    /// their making to the frame's end: let go of while the projection that
+    /// reads them is still in flight, they are destroyed in the middle of
+    /// the frame's GPU work.
+    held: std::cell::RefCell<Vec<wgpu::Texture>>,
+}
+
+#[cfg(target_os = "windows")]
+impl EacFrame for D3d11EacFrame {
+    type Scratch = ();
+
+    fn project_8(&self, _pipeline: &Device, _job: &EacJob, _scratch: &mut ())
+        -> Result<(wgpu::Texture, wgpu::Texture)>
+    {
+        Err(Error::Ffmpeg("an 8-bit projection of a frame held as 16-bit textures".into()))
+    }
+
+    /// Both streams imported (a wgpu texture over the D3D11 texture's
+    /// memory, no copy), the two lens crosses assembled on the GPU at 16
+    /// bits (so the 10 bits of the streams survive), each eye projected
+    /// from its cross.
+    fn project_16(&self, pipeline: &Device, job: &EacJob) -> Option<Result<(wgpu::Texture, wgpu::Texture)>> {
+        use crate::gpu::Lens;
+        let both = || -> Result<(wgpu::Texture, wgpu::Texture)> {
+            // SAFETY: the handles are live shared RGBA16 textures of the
+            // sizes they state, on this context's adapter, for as long as
+            // `self` is.
+            let s0 = unsafe { self.ctx.import_rgba16(&pipeline.device, &self.shared.s0) }?;
+            let s4 = unsafe { self.ctx.import_rgba16(&pipeline.device, &self.shared.s4) }?;
+            let cross_a = pipeline.rgba16_to_eac_cross(&s0, &s4, Lens::A, job.dims)?;
+            let cross_b = pipeline.rgba16_to_eac_cross(&s0, &s4, Lens::B, job.dims)?;
+            let ((rl, sl), (rr, sr)) = (job.left, job.right);
+            let eyes = if job.fisheye_out {
+                (pipeline.project_cross_texture_to_fisheye_texture_16(&cross_b, job.eye_w, job.eye_h, rl, sl, job.lens_left)?,
+                 pipeline.project_cross_texture_to_fisheye_texture_16(&cross_a, job.eye_w, job.eye_h, rr, sr, job.lens_right)?)
+            } else {
+                (pipeline.project_cross_texture_to_equirect_texture_16(&cross_b, job.eye_w, job.eye_h, rl, sl, job.lens_left)?,
+                 pipeline.project_cross_texture_to_equirect_texture_16(&cross_a, job.eye_w, job.eye_h, rr, sr, job.lens_right)?)
+            };
+            self.held.borrow_mut().extend([s0, s4, cross_a, cross_b]);
+            Ok(eyes)
+        };
+        Some(both())
+    }
+}
+
 /// The part of a `.360` export an encoder opener may want to mention.
 #[allow(dead_code)]
 struct EacSpan {
@@ -3717,15 +3918,7 @@ fn run_eac_frames<F: EacFeed>(
     // covers the whole chain when stabilizing; otherwise (empty per_eye)
     // probe the chain — per_eye.len() would clip the audio to nothing.
     let one_pass_audio_tmp = if one_pass {
-        let total_video_frames = if per_eye.is_empty() {
-            if cfg.segments.len() > 1 {
-                cfg.segments.iter().map(|s| chain_segment_frames(s, cfg.fps)).sum::<usize>()
-            } else {
-                crate::decode::probe_video(&cfg.source_path)
-                    .map(|p| (p.duration_sec * p.fps as f64).round() as usize)
-                    .unwrap_or(0)
-            }
-        } else { per_eye.len() };
+        let total_video_frames = if per_eye.is_empty() { clip_slots(cfg) } else { per_eye.len() };
         let dur = trim_out_frame
             .map(|o| (o.saturating_sub(trim_in_frame)) as f64 * dt)
             .unwrap_or((total_video_frames.saturating_sub(trim_in_frame as usize)) as f64 * dt);
@@ -3737,6 +3930,38 @@ fn run_eac_frames<F: EacFeed>(
         }
         atmp
     } else { None };
+
+    // A feed of GPU-held frames (`wide_only`) is read back in the encoder's
+    // own layout: the planes the GPU composed where it takes planes (P010
+    // for a hardware H.265 encoder, 4:2:2 for ProRes: video range, no
+    // conversion on the CPU), else the packed 16-bit frame. Its encoder
+    // runs on a thread of its own, so that the copy into its frame, the
+    // encode and the mux overlap the next frame's GPU work
+    // (`VR180_ENCODE_INLINE=1` keeps it in line: the same file). Every
+    // other feed calls its encoder in line, as before.
+    let wide_readback = feed.wide_only() && matches!(sink, FrameSink::Readback);
+    let plane_feed = if encoder.wants_p010() {
+        PlaneFeed::P010
+    } else if encoder.wants_yuv422p10() {
+        PlaneFeed::P210
+    } else {
+        PlaneFeed::Rgba64
+    };
+    let encoder_threaded = wide_readback && std::env::var("VR180_ENCODE_INLINE").as_deref() != Ok("1");
+    if wide_readback {
+        tracing::info!("{tag}: encode input = {}, encoder {}",
+            match plane_feed {
+                PlaneFeed::P010 => "P010 planes composed on the GPU (no swscale)",
+                PlaneFeed::P210 => "P210 planes composed on the GPU (4:2:2, no swscale)",
+                _ => "RGBA64 (swscale)",
+            },
+            if encoder_threaded { "on its own thread" } else { "in line" });
+    }
+    let mut encoder = if encoder_threaded {
+        crate::encode::EncodeStage::on_thread(encoder)?
+    } else {
+        crate::encode::EncodeStage::inline(encoder)
+    };
 
     let color_plan = &cfg.color_stack;
     let color_any = color_plan.any_active();
@@ -3819,6 +4044,24 @@ fn run_eac_frames<F: EacFeed>(
                 }
                 #[cfg(not(target_os = "macos"))]
                 { let _ = (&job, p210); unreachable!(); }
+            }
+            FrameSink::Readback if wide_readback => {
+                // The 16-bit chain on the GPU (a 10-bit stream's 10 bits
+                // survive into the cross and the eye), each eye graded (a
+                // no-op for an identity plan), composed in the encoder's
+                // layout (video range, as the encoder tags the stream) and
+                // read back.
+                let (left, right) = frame.project_16(pipeline, &job)
+                    .ok_or_else(|| Error::Ffmpeg("a 16-bit readback of a frame held at 8 bits".into()))??;
+                // As a pair: what the stack reads off the frame (the tone
+                // controls' levels) is then one thing for both eyes.
+                let (left_g, right_g) = pipeline.apply_color_stack_pair_16(
+                    &left, &right, cfg.eye_w, cfg.eye_h, color_plan, None)?;
+                let l_final = left_g.as_ref().unwrap_or(&left);
+                let r_final = right_g.as_ref().unwrap_or(&right);
+                let (composed, _, _) = read_back_composed(
+                    pipeline, l_final, r_final, cfg.eye_w, cfg.eye_h, sbs_w, sbs_h, false, plane_feed)?;
+                encoder.encode_planes(composed, 1)?;
             }
             FrameSink::Readback => {
                 // The 8-bit chain, read back; the colour stack runs on the
@@ -3972,8 +4215,8 @@ fn export_eac_zerocopy_vt(
 ///
 /// 10-bit only (the gate requires `bit_depth == 10`): the source's 10 bits
 /// survive end to end (P010 → Rgba16 cross → Rgba16 project → P010 encode),
-/// matching the macOS VT 10-bit arm. 8-bit output / libx265 / multi-segment
-/// take the portable path.
+/// matching the macOS VT 10-bit arm. Every other encoder behind this decoder
+/// is fed by a readback, in the shared loop ([`D3d11EacFeed`]).
 #[cfg(target_os = "windows")]
 fn export_eac_gpu_resident(
     pipeline: Arc<Device>,
@@ -3982,7 +4225,6 @@ fn export_eac_gpu_resident(
     (lens_l, lens_r): (crate::gpu::EacLensAdjust, crate::gpu::EacLensAdjust),
     ctx: crate::interop_windows::VulkanImportCtx,
     iter: crate::fisheye_decode::SegmentedD3d11SharedStreamPairIter,
-    nvenc_tail: bool,
     progress_cb: &mut impl FnMut(ExportProgress),
     cancel: Arc<AtomicBool>,
 ) -> Result<()> {
@@ -3990,23 +4232,14 @@ fn export_eac_gpu_resident(
     use crate::gpu::Lens;
     use crate::fisheye_decode::SharedEacPair;
 
-    // NVENC on a machine with CUDA keeps the fully GPU-resident handoff
-    // (`nvenc_tail`, from `eac_arms`); every other encoder takes the
-    // readback encode tail (same split as the OSV arms) — the
-    // decode/assemble/project/color front end is identical either way.
     // The CUDA bindings panic where their library is not: asked again here,
     // so that no caller can reach them without it.
-    if nvenc_tail {
-        crate::nvenc_cuda::available().map_err(|why| Error::Ffmpeg(format!("CUDA: {why}")))?;
-    }
+    crate::nvenc_cuda::available().map_err(|why| Error::Ffmpeg(format!("CUDA: {why}")))?;
 
     // Bind the device-0 primary CUDA context to THIS thread; ffmpeg's CUDA
-    // hwdevice + our external-memory imports both share it. NVENC tail only —
-    // the readback tail never touches CUDA.
-    let _cuda = if nvenc_tail {
-        Some(cudarc::driver::CudaDevice::new(0)
-            .map_err(|e| Error::Ffmpeg(format!("cuda primary ctx: {e:?}")))?)
-    } else { None };
+    // hwdevice + our external-memory imports both share it.
+    let _cuda = cudarc::driver::CudaDevice::new(0)
+        .map_err(|e| Error::Ffmpeg(format!("cuda primary ctx: {e:?}")))?;
 
     let dims = iter.dims();
     let (nw, nh) = iter.native_dims();
@@ -4014,159 +4247,69 @@ fn export_eac_gpu_resident(
     let sbs_h = cfg.eye_h;
     let fisheye_out = matches!(cfg.projection, FisheyeExportProjection::Fisheye);
     tracing::info!(
-        "export_eac (GPU-resident): EAC native {}x{} (cross_w={}) → {}x{} SBS → {}, proj={:?}",
-        nw, nh, dims.cross_w(), sbs_w, sbs_h,
-        if nvenc_tail { "NVENC(CUDA)".to_string() } else { format!("{:?} (readback feed)", cfg.encoder) },
-        cfg.projection
+        "export_eac (GPU-resident): EAC native {}x{} (cross_w={}) → {}x{} SBS → NVENC(CUDA), proj={:?}",
+        nw, nh, dims.cross_w(), sbs_w, sbs_h, cfg.projection
     );
 
+    // The in and out points by frame number, as the shared `.360` loop
+    // ([`run_eac_frames`]) counts them: every arm then writes the same
+    // frames, and starts its audio at the same moment, for the same trim.
     let dt = 1.0 / cfg.fps as f64;
     let t_in = cfg.trim_in_s.unwrap_or(0.0).max(0.0);
-    let t_out = cfg.trim_out_s.map(|t| t.max(t_in + 1e-3)).unwrap_or(f64::INFINITY);
     let trim_in_frame = (t_in * cfg.fps as f64).round() as u32;
-    let total_frames_to_write = if t_out.is_finite() {
-        ((t_out - t_in) * cfg.fps as f64).round() as u64
-    } else {
-        (per_eye.len() as f64 - t_in * cfg.fps as f64).round().max(0.0) as u64
+    let trim_out_frame = cfg.trim_out_s.map(|t| (t * cfg.fps as f64).round() as u32);
+    // The clip's length: `per_eye` covers it when stabilizing; an empty one
+    // says nothing (and would clip the audio to nothing).
+    let clip_frames = if per_eye.is_empty() { clip_slots(&cfg) } else { per_eye.len() };
+    let total_frames_to_write = match trim_out_frame {
+        Some(out) => out.saturating_sub(trim_in_frame) as u64,
+        None => clip_frames.saturating_sub(trim_in_frame as usize) as u64,
     };
 
     let mut iter = iter;
-    if t_in > 0.001 { iter.seek(t_in)?; }
+    if trim_in_frame > 0 { iter.seek(trim_in_frame as f64 * dt)?; }
 
     // One-pass: encode straight to the final file with the stereo audio
-    // muxed inline — no `.video.tmp` + full re-mux copy, which at ProRes
-    // bitrates took longer than the encode. Both tails carry it (NVENC via
-    // `CudaNvencEncoder`'s InlineAudio, ProRes/libx265 via the shared
-    // `attach_audio_passthrough`); ambisonic/APAC keep temp+finalize.
+    // muxed inline (`CudaNvencEncoder`'s InlineAudio) — no `.video.tmp` +
+    // full re-mux copy; ambisonic/APAC keep temp+finalize.
     let one_pass = one_pass_audio_eligible(&cfg);
     let video_tmp = if one_pass { cfg.output_path.clone() }
                     else { video_only_temp_path(&cfg.output_path) };
     let one_pass_audio = if one_pass {
-        Some(stereo_audio_source(&cfg, t_in, total_frames_to_write as f64 / cfg.fps as f64))
+        Some(stereo_audio_source(&cfg, trim_in_frame as f64 * dt, total_frames_to_write as f64 / cfg.fps as f64))
     } else { None };
-    // (source, offset, clip) for whichever encode thread engages — the
+    // (source, offset, clip) for the encode thread — the
     // source is the ffconcat chain playlist for a merged recording, so
     // multi-segment audio is one continuous timeline the window cuts from.
     let enc_audio = one_pass_audio.as_ref().map(|(asrc, _, aoff)| {
         (asrc.clone(), *aoff, total_frames_to_write as f64 / cfg.fps as f64)
     });
 
-    // ── Encode tail, by backend (mirrors the OSV arms) ────────────────
-    // NVENC: ring of CUDA-shared P010 frames — main composes frame N+k
-    // while the encode thread feeds NVENC frame N.
-    // ProRes / libx265: the encode thread owns an `H265Encoder` and reports
-    // its native input over a format handshake; the main thread composes
-    // P010 / P210 / RGBA64 on the GPU and reads the planes back. ProRes
-    // itself encodes on FFmpeg's Vulkan device when `prores_ks_vulkan` is
-    // available (CPU `prores_ks` fallback inside the encoder open).
+    // ── Encode tail ───────────────────────────────────────────────────
+    // A ring of CUDA-shared P010 frames: main composes frame N+k while the
+    // encode thread feeds NVENC frame N.
     struct EncMsg { y_ptr: u64, y_pitch: usize, uv_ptr: u64, uv_pitch: usize }
-    enum EncFrame {
-        P010 { y: Vec<u8>, uv: Vec<u8> },
-        Yuv422 { y: Vec<u8>, uv: Vec<u8> },
-        Rgba64(Vec<u8>),
-    }
-    #[derive(Clone, Copy, PartialEq)]
-    enum ZcFeed { P010, Yuv422P10, Rgba64 }
-    enum Tail {
-        Nvenc {
-            ring: Vec<SharedP010Frame>,
-            enc_tx: std::sync::mpsc::SyncSender<EncMsg>,
-            handle: std::thread::JoinHandle<Result<u64>>,
-        },
-        Readback {
-            feed: ZcFeed,
-            frame_tx: std::sync::mpsc::SyncSender<EncFrame>,
-            handle: std::thread::JoinHandle<Result<u64>>,
-        },
-    }
     const RING: usize = 4;
-    let tail = if nvenc_tail {
-        let ring: Vec<SharedP010Frame> = (0..RING)
-            .map(|_| SharedP010Frame::new(&ctx, &pipeline.device, sbs_w, sbs_h))
-            .collect::<Result<Vec<_>>>()?;
-        tracing::info!("export_eac (GPU-resident): {RING}-slot shared P010 ring ready");
-        let (enc_tx, enc_rx) = std::sync::mpsc::sync_channel::<EncMsg>(RING - 2);
-        let (efps, ebr, etmp) = (cfg.fps, cfg.bitrate_kbps, video_tmp.clone());
-        let nv_audio = enc_audio.clone();
-        let handle = std::thread::spawn(move || -> Result<u64> {
-            let _cuda = cudarc::driver::CudaDevice::new(0)
-                .map_err(|e| Error::Ffmpeg(format!("encode-thread cuda ctx: {e:?}")))?;
-            let mut encoder = CudaNvencEncoder::new(&etmp, sbs_w, sbs_h, efps, ebr, nv_audio)?;
-            let mut n: u64 = 0;
-            while let Ok(m) = enc_rx.recv() {
-                unsafe { encoder.encode_cuda_planes(m.y_ptr, m.y_pitch, m.uv_ptr, m.uv_pitch)?; }
-                n += 1;
-            }
-            encoder.finish()?;
-            Ok(n)
-        });
-        tracing::info!("export_eac (GPU-resident): NVENC(CUDA) encode thread up");
-        Tail::Nvenc { ring, enc_tx, handle }
-    } else {
-        // ProRes: warm the process-wide FFmpeg Vulkan device NOW, before the
-        // decode/GPU threads load the driver — a cold device create
-        // mid-export measured 21–63 s (vs ~0.2 s quiescent). No-op after the
-        // first export.
-        if cfg.encoder == EncoderBackend::ProResKs
-            && std::env::var_os("VR180_NO_PRORES_VULKAN").is_none()
-        {
-            let t0 = std::time::Instant::now();
-            let ok = crate::encode::warm_prores_vulkan();
-            tracing::info!(
-                "export_eac (GPU-resident): prores_ks_vulkan warm = {ok} ({:?})",
-                t0.elapsed());
+    let ring: Vec<SharedP010Frame> = (0..RING)
+        .map(|_| SharedP010Frame::new(&ctx, &pipeline.device, sbs_w, sbs_h))
+        .collect::<Result<Vec<_>>>()?;
+    tracing::info!("export_eac (GPU-resident): {RING}-slot shared P010 ring ready");
+    let (enc_tx, enc_rx) = std::sync::mpsc::sync_channel::<EncMsg>(RING - 2);
+    let (efps, ebr, etmp) = (cfg.fps, cfg.bitrate_kbps, video_tmp.clone());
+    let nv_audio = enc_audio.clone();
+    let handle = std::thread::spawn(move || -> Result<u64> {
+        let _cuda = cudarc::driver::CudaDevice::new(0)
+            .map_err(|e| Error::Ffmpeg(format!("encode-thread cuda ctx: {e:?}")))?;
+        let mut encoder = CudaNvencEncoder::new(&etmp, sbs_w, sbs_h, efps, ebr, nv_audio)?;
+        let mut n: u64 = 0;
+        while let Ok(m) = enc_rx.recv() {
+            unsafe { encoder.encode_cuda_planes(m.y_ptr, m.y_pitch, m.uv_ptr, m.uv_pitch)?; }
+            n += 1;
         }
-        let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<EncFrame>(2);
-        let (fmt_tx, fmt_rx) = std::sync::mpsc::sync_channel::<ZcFeed>(1);
-        let enc_video_tmp = video_tmp.clone();
-        let (enc_backend, enc_fps, enc_bitrate, enc_bd, enc_prores) =
-            (cfg.encoder, cfg.fps, cfg.bitrate_kbps, cfg.bit_depth, cfg.prores_profile);
-        let rb_audio = enc_audio.clone();
-        let handle = std::thread::spawn(move || -> Result<u64> {
-            let mut encoder = open_h265_encoder(
-                &enc_video_tmp, sbs_w, sbs_h, enc_fps, enc_bitrate,
-                enc_backend, enc_bd, enc_prores,
-            )?;
-            if let Some((asrc, off, dur)) = rb_audio {
-                if let Err(e) = encoder.attach_audio_passthrough(&asrc, off, dur) {
-                    tracing::warn!("one-pass audio attach failed: {e} — video-only output");
-                }
-            }
-            // Report the encoder's native input so the main thread produces
-            // the matching layout. On create-failure we never send → main's
-            // recv errs and the pipeline winds down; the error surfaces at
-            // the join.
-            let _ = fmt_tx.send(if encoder.wants_p010() {
-                ZcFeed::P010
-            } else if encoder.wants_yuv422p10() {
-                ZcFeed::Yuv422P10
-            } else {
-                ZcFeed::Rgba64
-            });
-            let mut n: u64 = 0;
-            while let Ok(f) = frame_rx.recv() {
-                match f {
-                    EncFrame::P010   { y, uv } => encoder.encode_frame_p010(&y, &uv)?,
-                    EncFrame::Yuv422 { y, uv } => encoder.encode_frame_yuv422p10_msb(&y, &uv)?,
-                    EncFrame::Rgba64(b)        => encoder.encode_frame_rgba64(&b)?,
-                }
-                n += 1;
-            }
-            encoder.finish()?;
-            Ok(n)
-        });
-        // Block until the encoder is open and reports its input format.
-        let feed = fmt_rx.recv().unwrap_or(ZcFeed::Rgba64);
-        tracing::info!(
-            "export_eac (GPU-resident): encode input = {}",
-            match feed {
-                ZcFeed::P010 => "P010 (GPU compose, no swscale)",
-                ZcFeed::Yuv422P10 => "P210→yuv422p10 (GPU 4:2:2 compose → ProRes, no swscale)",
-                ZcFeed::Rgba64 => "RGBA64 (swscale)",
-            }
-        );
-        Tail::Readback { feed, frame_tx, handle }
-    };
+        encoder.finish()?;
+        Ok(n)
+    });
+    tracing::info!("export_eac (GPU-resident): NVENC(CUDA) encode thread up");
 
     let color_plan = cfg.color_stack.clone();
     let view = cfg.view_adjust;
@@ -4202,15 +4345,15 @@ fn export_eac_gpu_resident(
     loop {
         let sp = match pair_rx.recv() { Ok(s) => s, Err(_) => break };
         if cancel.load(Ordering::SeqCst) { break; }
-        if sp.pts_s.is_finite() && sp.pts_s >= t_out { break; }
-        // Drop the keyframe run-in (pts before trim-in).
-        if sp.pts_s.is_finite() && sp.pts_s < t_in - 0.5 * dt { continue; }
+        // Drop the keyframe run-in (the frames before the in point's).
+        if sp.pts_s.is_finite() && sp.pts_s < (trim_in_frame as f64 - 0.5) * dt { continue; }
 
         // Absolute source frame index → per-eye stab/RS lookup (identity
         // past the end / when stabilization is off and per_eye is empty).
         let abs_idx = if sp.pts_s.is_finite() && sp.pts_s >= 0.0 {
             (sp.pts_s / dt).round() as usize
         } else { trim_in_frame as usize + written as usize };
+        if trim_out_frame.is_some_and(|out| abs_idx as u32 >= out) { break; }
         let ((mut rl, sl), (mut rr, sr)) = per_eye.get(abs_idx).copied()
             .unwrap_or((
                 (EquirectRotation::IDENTITY, crate::gpu::EquirectRsParams::DISABLED),
@@ -4243,77 +4386,34 @@ fn export_eac_gpu_resident(
         let l_final = left_g.as_ref().unwrap_or(&left16);
         let r_final = right_g.as_ref().unwrap_or(&right16);
 
-        match &tail {
-            Tail::Nvenc { ring, enc_tx, .. } => {
-                // Compose video-range Rec.709 P010 plane textures
-                // (AVCOL_RANGE_MPEG — the distribution standard, consistent
-                // with the portable path), then copy into this ring slot's
-                // CUDA-shared linear images.
-                let sh = &ring[written as usize % RING];
-                let (y_opt, uv_opt) = pipeline.compose_sbs_to_p010_textures(l_final, r_final, cfg.eye_w, cfg.eye_h, false)?;
-                {
-                    let mut enc = pipeline.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("gpu_resident_eac_copy_to_shared"),
-                    });
-                    let copy = |enc: &mut wgpu::CommandEncoder, src: &wgpu::Texture, dst: &wgpu::Texture, w: u32, h: u32| {
-                        enc.copy_texture_to_texture(
-                            wgpu::TexelCopyTextureInfo { texture: src, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                            wgpu::TexelCopyTextureInfo { texture: dst, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                        );
-                    };
-                    copy(&mut enc, &y_opt, sh.y_texture(), sbs_w, sbs_h);
-                    copy(&mut enc, &uv_opt, sh.uv_texture(), sbs_w / 2, sbs_h / 2);
-                    pipeline.queue.submit(Some(enc.finish()));
-                }
-                let _ = pipeline.device.poll(wgpu::PollType::wait_indefinitely());
+        // Compose video-range Rec.709 P010 plane textures
+        // (AVCOL_RANGE_MPEG — the distribution standard, consistent
+        // with the portable path), then copy into this ring slot's
+        // CUDA-shared linear images.
+        let sh = &ring[written as usize % RING];
+        let (y_opt, uv_opt) = pipeline.compose_sbs_to_p010_textures(l_final, r_final, cfg.eye_w, cfg.eye_h, false)?;
+        {
+            let mut enc = pipeline.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("gpu_resident_eac_copy_to_shared"),
+            });
+            let copy = |enc: &mut wgpu::CommandEncoder, src: &wgpu::Texture, dst: &wgpu::Texture, w: u32, h: u32| {
+                enc.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo { texture: src, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                    wgpu::TexelCopyTextureInfo { texture: dst, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                    wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                );
+            };
+            copy(&mut enc, &y_opt, sh.y_texture(), sbs_w, sbs_h);
+            copy(&mut enc, &uv_opt, sh.uv_texture(), sbs_w / 2, sbs_h / 2);
+            pipeline.queue.submit(Some(enc.finish()));
+        }
+        let _ = pipeline.device.poll(wgpu::PollType::wait_indefinitely());
 
-                // Hand the (Copy) CUDA plane pointers to the encode thread.
-                let (y_ptr, y_pitch) = sh.y_cuda();
-                let (uv_ptr, uv_pitch) = sh.uv_cuda();
-                if enc_tx.send(EncMsg { y_ptr, y_pitch, uv_ptr, uv_pitch }).is_err() {
-                    break; // encode thread died — surfaced at join
-                }
-            }
-            Tail::Readback { feed, frame_tx, .. } => {
-                // GPU compose in the encoder's native layout, read the
-                // planes back, hand them to the encode thread (which
-                // overlaps its ProRes/x265 work with the next frame's
-                // decode + GPU stage). Same feeds as the OSV zc arm.
-                let frame = match feed {
-                    ZcFeed::P010 => {
-                        let (y_tex, uv_tex) = pipeline.compose_sbs_to_p010_textures(
-                            l_final, r_final, cfg.eye_w, cfg.eye_h, false,
-                        )?;
-                        let y = pipeline.read_texture_planar(&y_tex, sbs_w, sbs_h, 2)?;
-                        let uv = pipeline.read_texture_planar(&uv_tex, sbs_w / 2, sbs_h / 2, 4)?;
-                        EncFrame::P010 { y, uv }
-                    }
-                    ZcFeed::Yuv422P10 => {
-                        // ProRes: GPU does RGB→YUV 4:2:2 (P210 planes, full
-                        // vertical chroma, video-range); the encode thread
-                        // deinterleaves + LSB-aligns into yuv422p10le. No
-                        // CPU RGB→YUV swscale at all.
-                        let (y_tex, uv_tex) = pipeline.compose_sbs_to_p210_textures(
-                            l_final, r_final, cfg.eye_w, cfg.eye_h, false,
-                        )?;
-                        let y = pipeline.read_texture_planar(&y_tex, sbs_w, sbs_h, 2)?;
-                        let uv = pipeline.read_texture_planar(&uv_tex, sbs_w / 2, sbs_h, 4)?;
-                        EncFrame::Yuv422 { y, uv }
-                    }
-                    ZcFeed::Rgba64 => {
-                        let sbs_tex_16 = pipeline.compose_sbs_textures_16(
-                            l_final, r_final, cfg.eye_w, cfg.eye_h,
-                        )?;
-                        EncFrame::Rgba64(
-                            pipeline.read_texture_rgba64(&sbs_tex_16, sbs_w, sbs_h)?
-                        )
-                    }
-                };
-                if frame_tx.send(frame).is_err() {
-                    break; // encoder failed to open — surfaced at join
-                }
-            }
+        // Hand the (Copy) CUDA plane pointers to the encode thread.
+        let (y_ptr, y_pitch) = sh.y_cuda();
+        let (uv_ptr, uv_pitch) = sh.uv_cuda();
+        if enc_tx.send(EncMsg { y_ptr, y_pitch, uv_ptr, uv_pitch }).is_err() {
+            break; // encode thread died — surfaced at join
         }
 
         drop(sp);
@@ -4327,18 +4427,9 @@ fn export_eac_gpu_resident(
 
     drop(pair_rx);
     let decode_result = decode_handle.join();
-    let enc_result = match tail {
-        Tail::Nvenc { ring, enc_tx, handle } => {
-            drop(enc_tx); // end the encode thread's recv loop → flush + finish
-            let r = handle.join();
-            drop(ring);   // free shared frames only AFTER the encoder is done reading
-            r
-        }
-        Tail::Readback { frame_tx, handle, .. } => {
-            drop(frame_tx); // end the encode thread's recv loop → flush + finish
-            handle.join()
-        }
-    };
+    drop(enc_tx); // end the encode thread's recv loop → flush + finish
+    let enc_result = handle.join();
+    drop(ring);   // free shared frames only AFTER the encoder is done reading
     match enc_result {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => return Err(e),
@@ -4358,10 +4449,10 @@ fn export_eac_gpu_resident(
         }
         Err(_) => return Err(Error::Ffmpeg("export_eac (GPU-resident): decode thread panicked".into())),
     }
-    // Audio + metadata. One-pass (readback tail, stereo): audio was muxed
-    // inline straight into the final file — just drop the playlist temp.
-    // Otherwise (NVENC tail, ambisonic/APAC): same finalize as the portable
-    // EAC path (handles the GoPro ambisonic / APAC tracks + ffconcat).
+    // Audio + metadata. One-pass (stereo): audio was muxed inline straight
+    // into the final file — just drop the playlist temp. Otherwise
+    // (ambisonic/APAC): same finalize as the portable EAC path (handles the
+    // GoPro ambisonic / APAC tracks + ffconcat).
     if one_pass {
         if let Some((_, atmp, _)) = one_pass_audio {
             if let Some(t) = atmp { std::fs::remove_file(t).ok(); }
