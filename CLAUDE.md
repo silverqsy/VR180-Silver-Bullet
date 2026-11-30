@@ -5949,7 +5949,6 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       the carrier at the whole and at the binned size, a shifted window,
       one record alone). Windows: not compiled there; nothing in it is
       gated by platform.
-
 61. **Items 55 to 60 on Windows (2026-11-30, Windows box, RTX 4090;
     UNRELEASED).** Pulled `fde40ae` → `ea2bb64`, 26 commits. It builds as
     pushed and no code was changed for it. Tests: braw 6, core 63, fisheye
@@ -6380,6 +6379,54 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       picture. The progress total (the bullet above it) is plain Rust in
       the shared `.360` loop, no gate: a `.360` export with no out point
       shows the frames it will write there too.
+65. **ProRes on a Mac above the hardware encoder's size: VideoToolbox's
+    software encoder (2026-11-30, Mac; UNRELEASED).** The surface path
+    opened `prores_videotoolbox` with `allow_sw=0`. A frame the hardware
+    engine has no session for (`-12903`) fell to `prores_ks` on the
+    readback path: every frame read back, converted by swscale and encoded
+    on the processor.
+    - **Where the hardware stops (M5 Max, macOS 27.2, FFmpeg 8.0.1, probed
+      with synthetic frames):** about 67 megapixels a frame. Taken:
+      10240×5120, 12288×5120, 16384×3072, 11520×5760, 8192×8190. Not
+      taken: 8192×8192, 16384×4096, 11584×5792, 12288×6144, 13120×6560,
+      16384×8192. No limit of width or of height alone. With software
+      allowed every one of them opens.
+    - **Now.** `H265Encoder::create_zero_copy_vt_prores` asks the hardware
+      engine and, refused, asks again with `allow_sw=1`
+      (`create_zero_copy_vt_impl` has the switch; HEVC never sets it). The
+      frames stay on the surface path (P210 into VideoToolbox), the run
+      logs which encoder took them and the export bar's note says "frame
+      not taken by the hardware ProRes encoder: Apple's software ProRes
+      encoder". Only when VideoToolbox refuses both does the export go to
+      `prores_ks` on the readback path, as before. The three callers
+      (`open_portable_sink`, `open_zero_copy_sink`, the cube-map export)
+      are unchanged; the info line of the portable sink says P210 /
+      ProRes for a ProRes run now (it said P010 / Main10).
+    - **Measured** on a 13120×6560 frame, a transcode of a finished lens
+      export by the FFmpeg command: `prores_ks` 4.6 to 5.3 frames a
+      second and 54 to 56 dB of luma PSNR against the source;
+      VideoToolbox's software encoder 19 to 20 (25 to 28 fed surfaces),
+      61.6 to 62.6 dB, at the same bit rate (10 Gb/s, Standard). Its work
+      runs in `VTEncoderXPCService` on about ten cores. `prores_aw`: 9.9
+      a second at 7.7 Gb/s.
+    - **Checked in the app's own path (debug builds; the release build
+      was in use):** the encoder opens for 3840×1920 and 11520×5760 with
+      no note (hardware) and for 13120×6560 and 16384×8192 with the note;
+      13 frames of a raw take's stabilized lens frame of 13120×6560 from
+      enhanced frames export through the new path with the file's lens
+      description in place, 55 dB of luma PSNR against the same frames
+      through the old path, the same mean level. The old path's file has
+      no `colr` box and reads as untagged; the new one says Rec. 709.
+    - **Not done / not known.** Export speed in a release build and the
+      look of it in the UI. A Mac without the hardware engine (the same
+      second attempt is what it would get: not tried). The colour tags of
+      a `prores_ks` file: `create_with_bit_depth` sets none for ProRes
+      ("ProRes keeps its own colr handling"), which is also the path of a
+      Windows ProRes export: not looked at there.
+    - **Tests.** pipeline 321 (one new, macOS only: the surface ProRes
+      encoder opens at 3840×1920 and at 16384×8192). Windows: not
+      compiled there; the change is inside macOS-gated code but for the
+      comment and the log line of `open_portable_sink`.
 
 27. **2.5.5 release (2026-11-07, Mac) — PUBLISHED: tag `v2.5.5` @ `90f11b7`
    (`gh release edit v2.5.5 --draft=false --latest`; assets = DMG + mac app

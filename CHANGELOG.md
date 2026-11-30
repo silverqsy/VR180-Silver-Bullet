@@ -320,6 +320,20 @@ picture, the order of the eyes and the stabilization were right with the
   Windows where an export ran on the CPU (also in 2.6.0). It counts the
   frames from the in point to the clip's end now.
 
+### ProRes on a Mac: frames larger than the hardware encoder takes
+
+Apple's hardware ProRes encoder takes a frame of up to about 67
+megapixels (11520 × 5760, for one). A larger frame, such as a lens frame
+of 13120 × 6560 or one of 16384 × 8192, was handed to another ProRes
+encoder that runs on the processor, by way of a copy of every frame out
+of the graphics memory. It goes to Apple's own software ProRes encoder
+now, which takes the frames where they are. On a 13120 × 6560 frame on
+an M5 Max that encoder writes about four times the frames a second of
+the other (20 against 5), its picture is closer to the source, and the
+file states its colours (Rec. 709), which the files of the other
+encoder did not. The export bar says when it is at work. Frames the
+hardware encoder takes are encoded by it as before.
+
 ## 2.6.0 — 2026-11-24
 
 ### Insta360 X6: raw video

@@ -2797,9 +2797,12 @@ fn open_portable_sink(
         { unreachable!("zero-copy BGRA encode is macOS/VideoToolbox-only") }
     } else if use_zero_copy_p010 {
         // macOS/VideoToolbox-only zero-copy P010 path (HEVC Main10 or
-        // ProRes-VT). Same gating. A frame VideoToolbox will not take
-        // (ProRes above 8192×4096: `-12903`, no session) goes to the
-        // software encoder of the same codec on the readback path.
+        // ProRes-VT). Same gating. A ProRes frame the hardware engine has
+        // no session for (`-12903`) is taken by VideoToolbox's software
+        // ProRes encoder, still on this path
+        // (`create_zero_copy_vt_prores`). What VideoToolbox will not take
+        // at all goes to the software encoder of the same codec on the
+        // readback path.
         #[cfg(target_os = "macos")]
         {
             let attempt = if is_prores_vt {
@@ -2839,6 +2842,8 @@ fn open_portable_sink(
     // codecpar header stays unmodified here.
     if cfg.spatial.is_some() {
         tracing::info!("fisheye_export: P010 IOSurface → MV-HEVC (spatial video)");
+    } else if use_zero_copy_p010 && is_prores_vt {
+        tracing::info!("fisheye_export: zero-copy P210 IOSurface → VT (ProRes)");
     } else if use_zero_copy_p010 {
         tracing::info!("fisheye_export: zero-copy P010 IOSurface → VT (Main10)");
     } else if use_zero_copy_bgra {

@@ -2009,14 +2009,35 @@ impl H265Encoder {
     /// (Previously fed P010, which decimated chroma to 4:2:0 before a
     /// ≥4:2:2 codec; VT merely up-converted it back.) `prores_profile` =
     /// 0..=5 (Proxy/LT/Standard/HQ/4444/4444 XQ).
+    ///
+    /// The hardware engine is asked first. It has no session for a frame
+    /// of more than about 67 megapixels (`-12903`; measured on an M5 Max:
+    /// 11520×5760 and 8192×8190 are taken, 8192×8192, 13120×6560 and
+    /// 16384×8192 are not), nor on a Mac without the engine. VideoToolbox's
+    /// own software ProRes encoder is asked next: it takes the same
+    /// surfaces at every size tried (to 16384×8192), so the frames still
+    /// reach the encoder without a readback, at about four times the frames
+    /// a second of `prores_ks` on a 13120×6560 frame and closer to the
+    /// source. An error only when both refuse.
     pub fn create_zero_copy_vt_prores(
         path: &Path,
         w: u32, h: u32,
         fps: f32,
         prores_profile: i32,
     ) -> Result<Self> {
-        Self::create_zero_copy_vt_impl(path, w, h, fps, 0, 10,
-            EncoderBackend::ProResVideoToolbox, prores_profile)
+        let open = |allow_software: bool| Self::create_zero_copy_vt_impl(path, w, h, fps, 0, 10,
+            EncoderBackend::ProResVideoToolbox, prores_profile, allow_software);
+        match open(false) {
+            Ok(encoder) => Ok(encoder),
+            Err(hardware) => {
+                let encoder = open(true).map_err(|software| Error::Ffmpeg(format!(
+                    "{hardware}; with VideoToolbox's software encoder allowed: {software}")))?;
+                tracing::warn!("ProRes: the hardware encoder did not take {w}×{h} ({hardware}): VideoToolbox's software ProRes encoder takes the frames");
+                crate::fisheye_export::append_export_path_note(
+                    "frame not taken by the hardware ProRes encoder: Apple's software ProRes encoder");
+                Ok(encoder)
+            }
+        }
     }
 
     fn create_zero_copy_vt_with_format(
@@ -2027,9 +2048,13 @@ impl H265Encoder {
         bit_depth: u8,
     ) -> Result<Self> {
         Self::create_zero_copy_vt_impl(path, w, h, fps, bitrate_kbps, bit_depth,
-            EncoderBackend::VideoToolbox, 0)
+            EncoderBackend::VideoToolbox, 0, false)
     }
 
+    /// `allow_software`: let VideoToolbox use its software encoder where
+    /// the hardware one has no session (ProRes only: its software encoder
+    /// is a fast one; a software HEVC encode is refused, so a broken
+    /// hardware path shows instead of an export at a crawl).
     #[allow(clippy::too_many_arguments)]
     fn create_zero_copy_vt_impl(
         path: &Path,
@@ -2039,6 +2064,7 @@ impl H265Encoder {
         bit_depth: u8,
         backend: EncoderBackend,
         prores_profile: i32,
+        allow_software: bool,
     ) -> Result<Self> {
         crate::decode::init();
         use ffmpeg::ffi::*;
@@ -2161,7 +2187,7 @@ impl H265Encoder {
             // string `profile` opt is HEVC-only (main/main10); ProRes takes
             // its profile via the ctx field above.
             set_opt(raw, "realtime",        "0")?;
-            set_opt(raw, "allow_sw",        "0")?;
+            set_opt(raw, "allow_sw",        if allow_software { "1" } else { "0" })?;
             if !is_prores {
                 set_opt(raw, "profile", if bit_depth == 10 { "main10" } else { "main" })?;
             }
@@ -2305,6 +2331,26 @@ pub(crate) fn approx_rational(fps: f32) -> (i32, i32) {
     }
     // Fallback: scale by 1000 (lossy on weird fps but always positive).
     ((fps * 1000.0).round() as i32, 1000)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod prores_surface_tests {
+    use super::*;
+
+    /// A ProRes frame gets an encoder for surfaces at a size the hardware
+    /// engine takes and at one it does not (VideoToolbox's software encoder
+    /// then).
+    #[test]
+    fn a_prores_frame_of_any_size_opens_on_the_surface_path() {
+        let dir = std::env::temp_dir().join(format!("vr180-prores-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (w, h) in [(3840u32, 1920u32), (16384, 8192)] {
+            if let Err(e) = H265Encoder::create_zero_copy_vt_prores(&dir.join(format!("{w}x{h}.mov")), w, h, 59.94, 2) {
+                panic!("{w}x{h}: {e}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
