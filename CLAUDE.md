@@ -5950,6 +5950,101 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       one record alone). Windows: not compiled there; nothing in it is
       gated by platform.
 
+61. **Items 55 to 60 on Windows (2026-11-30, Windows box, RTX 4090;
+    UNRELEASED).** Pulled `fde40ae` → `ea2bb64`, 26 commits. It builds as
+    pushed and no code was changed for it. Tests: braw 6, core 63, fisheye
+    92, gui 96, pipeline 330 of 331 with the GPU ones (the one is the
+    fingerprint tool); on D3D12 329 of 331 (the lens frame's outermost
+    pixels, as before).
+    - **Nothing that was there moved.** The 61 exports of the A/B set are
+      byte-identical per stream to the build of 2026-11-28, with the same
+      38 engagements of a fast arm; the 36 preview-probe cases and the
+      eight with in and out points print the same lines.
+    - **Item 55, `app.rs` in parts.** The three Windows-gated pieces
+      compile where they went. In the app (scratch app folders): an X6
+      clip on the D3D11 zero-copy worker and a `.360` on the EAC one, each
+      going back to its in point at its out point; raw takes; the source,
+      view, stabilization, rolling shutter, lens and Colour panels and the
+      Format window draw; Export selected runs on the export's own device
+      (`export_device`: "dedicated wgpu device" in the log); Shift+S
+      writes the frame's two DNGs; the session is written at exit
+      (`on_exit`) and read at the next launch. Not seen: the 3D display's
+      window (one monitor on this box), the installer started at exit.
+    - **Item 56, opening clips.** A folder of twenty takes (2.5 TB, two of
+      them never closed by the camera) named at launch on a new app
+      folder: the window is there after 0.5 s and answers every one of 307
+      pings over 75 s (a `WM_NULL` every 200 ms, 300 ms to answer). After
+      3 s the list has the eighteen takes, the first is on screen (928
+      headers in 1.0 s), the two others are named under the list, and the
+      rows say `indexing 6%` and `to be indexed`. Nine takes are listed
+      from their own lists in 26 to 318 ms each, nine are walked: 5798
+      pairs of 66 GB in 18 s, 13 756 of 158 GB in 36 s, 59 528 of 677 GB
+      in 86 s, 300 to 700 headers a second. A take clicked while it waits
+      shows "Loading … indexing 11%" in the preview, 35 % twelve seconds
+      on, while the other listing stands at its 82 %. At the next launch
+      the eighteen come from their kept lists in 2 s, the window
+      answering throughout. Seen, left alone: the takes wait in the order
+      of the list, so one with a list of its own (a tenth of a second)
+      says `to be indexed` for as long as the walks ahead of it take (17 s
+      here).
+    - **Item 57, a take's own list.** `real_takes_list_as_their_headers_do`
+      over the takes on the share: 27 have a list, 74 718 pairs, and each
+      list gives what a walk of the capture gives, entry for entry; 1.05 s
+      from the lists in all, 393 s walked. Fourteen have none and are
+      walked, two were never closed and are not opened. All 27 lists are
+      of the first two shapes: no take here has a list with a row a record
+      and a mask of its eyes, which on Windows ran in the unit tests
+      alone.
+    - **Item 58, the three frames.** On the share: two takes of 5120²
+      (955 and 1420 pairs) and two of the 10-bit 3840² (1161 pairs, and
+      5046 with seven missing); none of 5504² with a record for each eye.
+      - They open: origins 1536 and 2176, levels 64 / 1023, each take's
+        own white balance. Sixty sampled pairs of the four (every 97th or
+        197th and the last): both sensors' samples, stamps and number are
+        the reference reader's on the same records (the camera side's
+        scalar unpackers compiled here as they are, x86-64, given the
+        records' places). A pair decodes in 11 ms (5120²) and 7 ms
+        (3840²).
+      - Camera original DNGs: 5120² in 20 tiles of 256 rows, 3840² in 16
+        of 240, 10 bits, 64 / 1023, the take's neutral.
+      - Exports, 22 runs, none failed: the plane feed and NVENC (read
+        ahead and read in line the same bytes, two of two), libx265,
+        ProRes, lens frame with and without a crop mask (stated to 110°
+        and to 77°), a mask on the half-equirect, a reframed view, 8192 ×
+        4096, and D3D12 against Vulkan (signed difference under 0.01 of
+        255, mean |Δ| 0.9 and 0.3). The pictures were looked at: the crop
+        with black outside its frame, upright.
+      - Archive copies of a stretch of each. One that keeps every sample:
+        each of 629 and 590 million samples is the take's, 3.12 to 2.05
+        and 3.39 to 2.50 bits a pixel, read back in 16 and 9 ms a pair.
+        Lossy through `hevc_nvenc`: 0.94 and 0.97 bits a pixel, 1.0 and
+        1.1 values rms, 24 and 26 at worst, every saturated sample
+        saturated, read back by the card's decoder in 59 and 36 ms a
+        pair. The three real-take tests pass on both.
+      - The windowless preview worker: half-equirect with the zoom still,
+        Lens Space, a reframed view, unstabilized, a crop mask, ten cases,
+        every one draws with no warning.
+      - In the app: a 5120² take opens as "Insta360 X6 raw video", 5120 ×
+        5120 at 29.970, with the Crop mask section and the
+        native-sharpness note in the Format window. It plays at 16 shown
+        a second (12 while two listings ran): the wait for a frame is 18
+        to 80 ms, and the take holds 620 MB a second where the share
+        gives about 500. Export selected over two seconds of each:
+        8192 × 4096 through NVENC, 120 frames in 6.5 s (3840², 60 fps)
+        and 60 frames in 4.1 s (5120²), stereo sound.
+    - **Item 59.** Its test passes here. Enhanced pictures are not read on
+      Windows, so nothing an export does changes.
+    - **Item 60, a photo's lens.** The build before against this one, on
+      two X6 stills and a QooCam still: 48 exports (PNG, JPEG and linear
+      DNG; half-equirect, disc, reframed square and 16:9; the swap; a view
+      adjustment; upside down; Overrides with and without coefficients on
+      one eye and on both; the other camera's preset) are the same files
+      byte for byte, and 18 preview lines (half-equirect, disc, reframed,
+      anaglyph, one eye) are the same.
+    - Local harness (gitignored): `examples/still_matrix.rs` is that
+      matrix; it and `dng_still_check_win` name the still's kind, preset
+      and Overrides as `StillExportConfig` has them now.
+
 27. **2.5.5 release (2026-11-07, Mac) — PUBLISHED: tag `v2.5.5` @ `90f11b7`
    (`gh release edit v2.5.5 --draft=false --latest`; assets = DMG + mac app
    zip + darwin-only `latest.json`, live at `releases/latest/download/latest.json`
