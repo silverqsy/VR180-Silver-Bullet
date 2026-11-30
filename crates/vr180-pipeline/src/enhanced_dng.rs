@@ -9,6 +9,13 @@
 //!
 //! - Three tags join IFD0: `0xCD3C` (16 bytes, a digest), `0xCD3D` (the
 //!   offset of a block of the file) and `0xCD3E` (its length).
+//! - The tags can list more than one block: a place and a length for each
+//!   in `0xCD3D` and `0xCD3E`, a digest of 16 bytes for each in `0xCD3C`.
+//!   Camera Raw 19.0 writes a file so when it saves it with the enhancement
+//!   asked for and not yet computed: the file then has one block of a few
+//!   hundred bytes, the request's settings (the length they unpack to and a
+//!   zlib stream), and no picture. Computed later, the picture is a second
+//!   block. Which of the two is listed first differs from file to file.
 //! - The block: 60 bytes of header (two words, the digest, width, height,
 //!   planes, sample type, a length, four more words), then a TIFF of its
 //!   own with one IFD: width × height, three 16-bit samples a pixel,
@@ -38,6 +45,9 @@ const TAG_BLOCK_OFFSET: u16 = 0xCD3D;
 const TAG_BLOCK_LENGTH: u16 = 0xCD3E;
 const HEADER: usize = 60;
 const JPEG_XL: u32 = 52546;
+/// More blocks than a file lists by far (one or two in the files seen): a
+/// longer list is not read.
+const BLOCKS: u32 = 64;
 
 fn bad(msg: impl std::fmt::Display) -> Error {
     Error::Ffmpeg(format!("enhanced picture: {msg}"))
@@ -99,6 +109,24 @@ fn read_at(file: &mut File, at: u64, len: usize) -> Result<Vec<u8>> {
     file.seek(SeekFrom::Start(at))?;
     file.read_exact(&mut buf).map_err(|_| bad(format!("the file ends before byte {}", at + len as u64)))?;
     Ok(buf)
+}
+
+/// A tag's SHORT or LONG values, however many: in the entry itself when
+/// they fit its four bytes, where it points when they do not. `None` for a
+/// tag the IFD has not, or of another type.
+fn values(file: &mut File, ifd: &Ifd, tag: u16) -> Result<Option<Vec<u32>>> {
+    let Some(&(_, kind, count, held)) = ifd.entry(tag) else { return Ok(None) };
+    let width = match kind {
+        3 => 2,
+        4 | 13 => 4,
+        _ => return Ok(None),
+    };
+    if count > BLOCKS {
+        return Err(bad(format!("tag {tag:#06X} lists {count} values")));
+    }
+    let len = width * count as usize;
+    let bytes = if len <= 4 { held[..len].to_vec() } else { read_at(file, ifd.u32_of(&held) as u64, len)? };
+    Ok(Some(bytes.chunks_exact(width).map(|b| if width == 2 { ifd.u16_of(b) as u32 } else { ifd.u32_of(b) }).collect()))
 }
 
 /// How one channel's codes become camera values.
@@ -172,7 +200,8 @@ pub fn channel_maps(xmp: &str) -> Option<[ChannelMap; 3]> {
 }
 
 /// The enhanced picture of the DNG at `path`; `None` for a DNG that holds
-/// none (a file no raw converter has enhanced, or not in this way).
+/// none (a file no raw converter has enhanced, or not in this way, or one
+/// whose enhancement is asked for and not computed).
 pub fn find(path: &Path) -> Result<Option<EnhancedPicture>> {
     let mut file = File::open(path)?;
     let size = file.metadata()?.len();
@@ -195,13 +224,34 @@ pub fn find(path: &Path) -> Result<Option<EnhancedPicture>> {
     tiff[4..8].copy_from_slice(&if little { 8u32.to_le_bytes() } else { 8u32.to_be_bytes() });
     tiff.extend_from_slice(&read_at(&mut file, at, 2 + 12 * n)?);
     let Some(ifd0) = first_ifd(&tiff) else { return Ok(None) };
-    let (Some(block_at), Some(block_len)) = (ifd0.value(TAG_BLOCK_OFFSET), ifd0.value(TAG_BLOCK_LENGTH)) else { return Ok(None) };
-    let (block_at, block_len) = (block_at as u64, block_len as u64);
-    if block_len < HEADER as u64 + 16 || block_at + block_len > size {
-        return Err(bad("the block the file points to is not inside it"));
+    // The blocks the file lists: a place and a length for each.
+    let (Some(starts), Some(lengths)) = (values(&mut file, &ifd0, TAG_BLOCK_OFFSET)?, values(&mut file, &ifd0, TAG_BLOCK_LENGTH)?) else { return Ok(None) };
+    if starts.len() != lengths.len() {
+        return Err(bad(format!("{} blocks are listed with {} lengths", starts.len(), lengths.len())));
     }
+    // The picture's block is the one whose header a TIFF follows; a
+    // request's settings have neither.
+    let mut pictures = Vec::new();
+    for (&at, &len) in starts.iter().zip(&lengths) {
+        let (at, len) = (at as u64, len as u64);
+        if at + len > size {
+            return Err(bad("a block the file points to is not inside it"));
+        }
+        if len < HEADER as u64 + 16 {
+            continue;
+        }
+        let header = read_at(&mut file, at, HEADER + 4)?;
+        if matches!(header[HEADER..], [b'I', b'I', 42, 0] | [b'M', b'M', 0, 42]) {
+            pictures.push((at, len, header));
+        }
+    }
+    let (block_at, block_len, header) = match pictures.len() {
+        // Settings alone: asked for, not computed.
+        0 => return Ok(None),
+        1 => pictures.remove(0),
+        n => return Err(bad(format!("the file holds {n} pictures, and nothing read here says which one its XMP describes"))),
+    };
     // The block's header, then its own TIFF.
-    let header = read_at(&mut file, block_at, HEADER)?;
     let h32 = |i: usize| u32::from_le_bytes([header[i], header[i + 1], header[i + 2], header[i + 3]]);
     let (width, height, planes, sample_type) = (h32(24), h32(28), h32(32), h32(36));
     if planes != 3 || sample_type != 3 || width == 0 || height == 0 {
@@ -393,8 +443,17 @@ mod tests {
         assert_eq!(fraction("1/0"), None);
     }
 
-    /// A file laid out as Camera Raw lays one out, with made-up tiles.
-    fn synthetic(dir: &Path, with_block: bool) -> std::path::PathBuf {
+    /// What a made-up file lists as its blocks, in the order of its tags.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Block {
+        /// The picture: a header and a TIFF of tiles.
+        Picture,
+        /// The settings of an enhancement asked for: a length and a zlib stream.
+        Request,
+    }
+
+    /// A file laid out as Camera Raw lays one out, with made-up tiles, listing `blocks`.
+    fn synthetic(dir: &Path, name: &str, blocks: &[Block]) -> std::path::PathBuf {
         let (w, h, tw, th) = (20u32, 14u32, 8u32, 8u32);
         let tiles: Vec<Vec<u8>> = (0..6u8).map(|i| vec![0xFF, 0x0A, i, i, i]).collect();
         // The block's own TIFF.
@@ -420,16 +479,34 @@ mod tests {
         for v in [w, h, 3, 3, inner.len() as u32 + 16, 2, 1, 0, 0] { block.extend_from_slice(&v.to_le_bytes()); }
         assert_eq!(block.len(), HEADER);
         block.extend_from_slice(&inner);
-        // The file: header, the block, the XMP, IFD0 at the end (as Camera Raw leaves it).
+        // A request's settings as a file holds them: the length they unpack to, then
+        // a zlib stream (294 bytes in the file this is modelled on; made-up ones here).
+        let mut request = 449u32.to_le_bytes().to_vec();
+        request.extend_from_slice(&[0x78, 0x9C]);
+        request.extend((0..288u32).map(|i| (i * 37 + 11) as u8));
+        // The file: header, the blocks, the XMP, IFD0, and after it the values that
+        // do not fit their entries (as Camera Raw leaves a file with two blocks).
         let mut file = b"II*\0\0\0\0\0".to_vec();
-        let block_at = file.len() as u32;
-        file.extend_from_slice(&block);
+        let mut listed = Vec::new();
+        for kind in blocks {
+            let bytes = if *kind == Block::Picture { &block } else { &request };
+            listed.push((file.len() as u32, bytes.len() as u32));
+            file.extend_from_slice(bytes);
+        }
         let xmp_at = file.len() as u32;
         file.extend_from_slice(XMP.as_bytes());
         let ifd_at = file.len() as u32;
         file[4..8].copy_from_slice(&ifd_at.to_le_bytes());
         let mut tags: Vec<(u16, u16, u32, u32)> = vec![(256, 4, 1, 10), (700, 1, XMP.len() as u32, xmp_at)];
-        if with_block { tags.extend([(0xCD3D, 4, 1, block_at), (0xCD3E, 4, 1, block.len() as u32)]); }
+        // One block: its place and length are in the entries themselves. More: the
+        // entries point at the lists, a digest of 16 bytes a block ahead of them.
+        let values_at = ifd_at + 2 + 12 * (tags.len() as u32 + 3) + 4;
+        let n = listed.len() as u32;
+        match listed[..] {
+            [] => {}
+            [(at, len)] => tags.extend([(0xCD3C, 1, 16, values_at), (0xCD3D, 4, 1, at), (0xCD3E, 4, 1, len)]),
+            _ => tags.extend([(0xCD3C, 1, 16 * n, values_at), (0xCD3D, 4, n, values_at + 16 * n), (0xCD3E, 4, n, values_at + 20 * n)]),
+        }
         file.extend_from_slice(&(tags.len() as u16).to_le_bytes());
         for (tag, kind, count, value) in tags {
             file.extend_from_slice(&tag.to_le_bytes());
@@ -438,7 +515,15 @@ mod tests {
             file.extend_from_slice(&value.to_le_bytes());
         }
         file.extend_from_slice(&0u32.to_le_bytes());
-        let path = dir.join(if with_block { "enhanced.dng" } else { "plain.dng" });
+        if !listed.is_empty() {
+            assert_eq!(file.len() as u32, values_at);
+            file.resize(file.len() + 16 * listed.len(), 7);
+            if listed.len() > 1 {
+                for (at, _) in &listed { file.extend_from_slice(&at.to_le_bytes()); }
+                for (_, len) in &listed { file.extend_from_slice(&len.to_le_bytes()); }
+            }
+        }
+        let path = dir.join(name);
         std::fs::write(&path, file).unwrap();
         path
     }
@@ -447,7 +532,7 @@ mod tests {
     fn a_files_picture_is_found_where_it_is() {
         let dir = std::env::temp_dir().join(format!("vr180-enhanced-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let picture = find(&synthetic(&dir, true)).unwrap().expect("a picture");
+        let picture = find(&synthetic(&dir, "enhanced.dng", &[Block::Picture])).unwrap().expect("a picture");
         assert_eq!((picture.width, picture.height, picture.tile_w, picture.tile_h), (20, 14, 8, 8));
         assert_eq!(picture.tiles.len(), 6);
         // The tiles are where the block's TIFF lists them, counted from the file's start.
@@ -457,13 +542,54 @@ mod tests {
         }
         assert_eq!(picture.channels[2].black, 3058.0);
         // A DNG nobody enhanced, and a file that is no TIFF.
-        assert_eq!(find(&synthetic(&dir, false)).unwrap(), None);
+        assert_eq!(find(&synthetic(&dir, "plain.dng", &[])).unwrap(), None);
         std::fs::write(dir.join("other.dng"), b"not a tiff at all").unwrap();
         assert_eq!(find(&dir.join("other.dng")).unwrap(), None);
         // Made-up tiles do not decode: the error says so instead of a picture of nothing.
         let mut out = vec![0u16; 20 * 14 * 4];
         assert!(picture.decode_rgba16(&dir.join("enhanced.dng"), &mut out).is_err());
         assert!(picture.decode_rgba16(&dir.join("enhanced.dng"), &mut [0u16; 8]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file saved with its enhancement asked for and computed later lists two
+    /// blocks: the request's settings and the picture, in either order.
+    #[test]
+    fn the_picture_is_found_among_a_files_blocks() {
+        let dir = std::env::temp_dir().join(format!("vr180-enhanced-blocks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let alone = find(&synthetic(&dir, "alone.dng", &[Block::Picture])).unwrap().expect("a picture");
+        // Behind the settings: the same picture, further into the file by their length.
+        let path = synthetic(&dir, "later.dng", &[Block::Request, Block::Picture]);
+        let later = find(&path).unwrap().expect("the picture behind the settings");
+        assert_eq!((later.width, later.height, later.tile_w, later.tile_h, later.channels), (20, 14, 8, 8, alone.channels));
+        let shifted: Vec<(u64, u64)> = alone.tiles.iter().map(|(at, len)| (at + 294, *len)).collect();
+        assert_eq!(later.tiles, shifted);
+        let bytes = std::fs::read(&path).unwrap();
+        for (i, (at, len)) in later.tiles.iter().enumerate() {
+            assert_eq!(&bytes[*at as usize..(*at + *len) as usize], &[0xFF, 0x0A, i as u8, i as u8, i as u8]);
+        }
+        // Ahead of the settings: files list the two either way round.
+        let first = find(&synthetic(&dir, "first.dng", &[Block::Picture, Block::Request])).unwrap().expect("the picture ahead of the settings");
+        assert_eq!(first.tiles, alone.tiles);
+        // Asked for, not computed: the file has settings and no picture. Not an error.
+        assert_eq!(find(&synthetic(&dir, "asked.dng", &[Block::Request])).unwrap(), None);
+        assert_eq!(find(&synthetic(&dir, "asked-twice.dng", &[Block::Request, Block::Request])).unwrap(), None);
+        // Two pictures: nothing says which one the XMP's maps read.
+        assert!(find(&synthetic(&dir, "two.dng", &[Block::Picture, Block::Request, Block::Picture])).is_err());
+        // A list that does not hold together: a block past the file's end, a place without a length.
+        let mut cut = bytes.clone();
+        cut.truncate(bytes.len() - 4);
+        cut.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        std::fs::write(dir.join("past.dng"), &cut).unwrap();
+        assert!(find(&dir.join("past.dng")).is_err());
+        let ifd_at = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        let lengths = ifd_at + 2 + 12 * 4;
+        assert_eq!(&bytes[lengths..lengths + 2], &0xCD3Eu16.to_le_bytes());
+        let mut uneven = bytes.clone();
+        uneven[lengths + 4..lengths + 8].copy_from_slice(&1u32.to_le_bytes());
+        std::fs::write(dir.join("uneven.dng"), &uneven).unwrap();
+        assert!(find(&dir.join("uneven.dng")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

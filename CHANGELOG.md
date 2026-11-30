@@ -178,6 +178,18 @@ picture, the order of the eyes and the stabilization were right with the
   and not: both sizes lie on the frame of the take's own size to a
   twentieth of a pixel, and hold detail finer than that frame can; 0.53
   and 0.63 s a frame pair on an M5 Max.
+- **An enhanced frame computed at a second opening.** Camera Raw can save
+  a frame with Super Resolution asked for and not yet computed, and
+  compute it when the file is opened again. Such a file lists the
+  request's settings beside the picture, and the app took it for a frame
+  that was not enhanced: the export used the capture's frame in its
+  place, enlarged, and a stretch of nothing but such files exported from
+  the capture at the size picked without enhanced frames. The picture is
+  found now wherever the file lists it. A file that holds the request
+  alone has no picture, and its frame comes from the capture. Checked on
+  files written by Camera Raw 19.0: the picture of a frame enhanced in
+  two steps is the one the same frame has when enhanced in one, byte for
+  byte, and the frame exported from it is the same frame.
 
 ### Joined files: enhanced frames in every clip or in none
 

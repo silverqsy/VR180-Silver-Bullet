@@ -5859,6 +5859,54 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       paired frames, of the records for one eye and of the sensor record
       take the three in), pipeline 317 (placement and timing of the
       three). Windows: not compiled there.
+59. **An enhanced frame computed at a second opening is read (2026-11-29,
+    Mac; UNRELEASED).** `enhanced_dng::find` took the place and the length
+    of the picture's block from the tags `0xCD3D` and `0xCD3E` as one
+    value each (item 34, Enhanced frames). A file can list more.
+    - **What a file lists.** Camera Raw 19.0 saves a frame whose
+      enhancement is asked for and not computed with one block of 294
+      bytes under the same three tags: the length its content unpacks to
+      and a zlib stream, the request's settings as XMP. When the picture
+      is computed at a later opening the tags list two blocks (`0xCD3D`
+      and `0xCD3E` hold two values each, `0xCD3C` 32 bytes: a digest for
+      each block), the settings and the picture. Which comes first
+      differs: the settings in one file seen, the picture in two. The
+      picture's digest is the one its block's header carries and the
+      XMP's `OriginalInstanceDigest`. The picture is the one the same
+      frame has when enhanced in one go: the same digest, 90 of 90 tiles
+      the same bytes, in both eyes.
+    - **What went wrong.** Two values in a tag read as no value: the file
+      counted as not enhanced. Its frame came from the capture, enlarged,
+      with a warning for the first such frame and the count at the end of
+      the run. A stretch of nothing but such files counted as one without
+      enhanced frames and exported from the capture, and the log said
+      nothing of it. A file with the request alone had its settings read
+      as a picture's header, an error.
+    - **Now.** `find` reads every block the tags list (`values`: a tag's
+      values in its entry or where it points; a list of more than 64 is
+      refused). The picture's block is the one whose 60-byte header a
+      TIFF follows. None: `Ok(None)`, the file has no picture. Two or
+      more: an error, since nothing read here says which one the XMP's
+      maps describe. A block that does not lie in the file, or places and
+      lengths that do not pair, are errors.
+    - **Checked** on copies of one frame of a take, both eyes, written by
+      Camera Raw 19.0 three ways: enhanced in one go; saved with the
+      request and computed at a second opening; saved with the request
+      alone. `find` gives the same picture for the first two (the decoded
+      camera values agree in every sample) and none for the third. The
+      frame exported from a folder of the second kind is the frame
+      exported from a folder of the first, sample for sample; the build
+      before this change exported the capture's frame from it, the same
+      picture as from the third kind.
+    - **Not established:** which steps in Camera Raw's own window leave a
+      file with a request and no picture. The request of these files was
+      written into their XMP by a script; Camera Raw saved it as the
+      block only when a file was opened alone.
+    - **Tests.** pipeline 318 (one new: the picture behind and ahead of a
+      request's settings, a request alone, two pictures, a block past the
+      file's end, places without lengths). Windows: not compiled there;
+      nothing in it is gated by platform, and enhanced pictures are not
+      read there.
 
 27. **2.5.5 release (2026-11-07, Mac) — PUBLISHED: tag `v2.5.5` @ `90f11b7`
    (`gh release edit v2.5.5 --draft=false --latest`; assets = DMG + mac app
