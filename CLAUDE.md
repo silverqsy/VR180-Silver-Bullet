@@ -6000,9 +6000,9 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       - They open: origins 1536 and 2176, levels 64 / 1023, each take's
         own white balance. Sixty sampled pairs of the four (every 97th or
         197th and the last): both sensors' samples, stamps and number are
-        the reference reader's on the same records (the camera side's
-        scalar unpackers compiled here as they are, x86-64, given the
-        records' places). A pair decodes in 11 ms (5120²) and 7 ms
+        the reference reader's on the same records (the independent
+        reader's scalar unpackers compiled here as they are, x86-64, given
+        the records' places). A pair decodes in 11 ms (5120²) and 7 ms
         (3840²).
       - Camera original DNGs: 5120² in 20 tiles of 256 rows, 3840² in 16
         of 240, 10 bits, 64 / 1023, the take's neutral.
