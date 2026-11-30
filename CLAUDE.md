@@ -6379,6 +6379,53 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       picture. The progress total (the bullet above it) is plain Rust in
       the shared `.360` loop, no gate: a `.360` export with no out point
       shows the frames it will write there too.
+    - **MAC SIDE PULLED IT (2026-11-30, Mac):** `ea2bb64` to `c9d816b`, the
+      eleven commits of items 61 to 64; the Mac's one unpushed commit
+      (item 65) went on top of them. It builds; tests braw 6, core 63,
+      fisheye 91, gui 94, pipeline 327, the five `inline_audio` ones among
+      them. One arm inside a macOS-gated item had been written without a
+      Mac compile, the `MvHevc` arm of
+      `encode_frame_rgba64`: it compiles, and no feed a Mac has hands that
+      function a frame (`wide_only` is true for the two D3D11 feeds
+      alone).
+      - **Every stored list, run at that head.** The three export lists
+        (26, 8 and 31 lines): every line the checksum it had, the hardware
+        encoders' files included, but for the 7 DNG lines of the third. A
+        DNG carries the app's version and those 7 had been stored before
+        2.6.0: written with the earlier version string all 7 are the
+        stored files, and the list is stored again. The 169 preview lines
+        print the same. So do the lists stored since: the one-lens list
+        (20 exports, 22 preview lines), the tone stage's 19 exports, the
+        list of every source kind (46 exports, 59 preview lines).
+      - **Item 64, a stopped export.** The build before the range against
+        this one, stopped from the progress call after 45 frames (no
+        window), each case through VideoToolbox HEVC, ProRes and libx265,
+        all of them one-pass. An X6 clip of 50 frames a second with its
+        out point 20 s after the in point: before, 0.900 s of picture
+        under 20.01 s of sound (938 packets); now 42 packets, from 5 ms to
+        0.901 s. A `.360` clip from 3 s with no out point: before, 1.500 s
+        of picture under 249.1 s of sound (11 678 packets); now 70
+        packets, from 8 ms to 1.501 s. The twelve files decode end to end
+        without an error.
+      - **Item 64, exports that ran to their end.** The stored lists
+        compare pictures alone, so nine two-second exports were made with
+        both builds: the X6 clip and the `.360` clip through the three
+        encoders and a raw take through VideoToolbox HEVC, one-pass, and
+        the X6 clip twice by the two-pass route (a four-channel track
+        asked of a clip with stereo sound alone, so the source's stereo
+        muxed afterwards). In every pair the sound packets (times, lengths,
+        bytes), the order of all packets in the file and the decoded
+        pictures are the same. The ProRes and libx265 files are the same
+        bytes. The hardware HEVC files differ in one or two bytes, a
+        number in an SEI message at the head of the first video packet, as
+        two runs of one build do.
+      - **Item 64, the progress total.** That `.360` clip holds 7566
+        frames; from 3 s with no out point the run announced 0 before and
+        announces 7476 now.
+      - Not looked at here: the Stop button itself and the export bar's
+        count in the window (the app was not started for this); items 61
+        to 63 have nothing a Mac shows beyond the build, the tests and the
+        lists above.
 65. **ProRes on a Mac above the hardware encoder's size: VideoToolbox's
     software encoder (2026-11-30, Mac; UNRELEASED).** The surface path
     opened `prores_videotoolbox` with `allow_sw=0`. A frame the hardware
@@ -6417,14 +6464,24 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       description in place, 55 dB of luma PSNR against the same frames
       through the old path, the same mean level. The old path's file has
       no `colr` box and reads as untagged; the new one says Rec. 709.
-    - **Not done / not known.** Export speed in a release build and the
-      look of it in the UI. A Mac without the hardware engine (the same
-      second attempt is what it would get: not tried). The colour tags of
+    - **In a release build (2026-11-30, after the pull):** 121 frames of
+      that 13120×6560 lens frame from enhanced frames, the old path and
+      the new one after the other: 122 s and 86 s, a second a frame
+      against 0.7. The 0.3 s a frame that is saved is the size of the
+      readback: the old path's own figures a frame are 357 ms to read and
+      decode the two enhanced pictures (from a network share), 299 ms of
+      readback, 38 ms in the encode call and 20 ms on the GPU. The making
+      of the frame is the larger part of both runs, so this run is three
+      tenths shorter, not four times faster as the encoders alone are.
+    - **Not done / not known.** The look of it in the UI. A Mac without
+      the hardware engine (the same second attempt is what it would get:
+      not tried). The colour tags of
       a `prores_ks` file: `create_with_bit_depth` sets none for ProRes
       ("ProRes keeps its own colr handling"), which is also the path of a
       Windows ProRes export: not looked at there.
-    - **Tests.** pipeline 321 (one new, macOS only: the surface ProRes
-      encoder opens at 3840×1920 and at 16384×8192). Windows: not
+    - **Tests.** pipeline 327 on the pulled head (one new, macOS only: the
+      surface ProRes encoder opens at 3840×1920 and at 16384×8192).
+      Windows: not
       compiled there; the change is inside macOS-gated code but for the
       comment and the log line of `open_portable_sink`.
 
