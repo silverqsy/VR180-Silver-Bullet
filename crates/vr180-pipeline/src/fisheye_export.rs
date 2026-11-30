@@ -3913,15 +3913,23 @@ fn run_eac_frames<F: EacFeed>(
         feed.feed_seek(trim_in_frame as f64 * dt)?;
     }
 
+    // The frames this export is expected to write: to the out point, or
+    // to the clip's end. `per_eye` covers the whole chain when stabilizing;
+    // otherwise (empty per_eye) the chain is probed — per_eye.len() would
+    // say none. The one-pass sound's window and the progress total both
+    // go by it.
+    let planned_frames = match trim_out_frame {
+        Some(out) => out.saturating_sub(trim_in_frame) as usize,
+        None => {
+            let clip_frames = if per_eye.is_empty() { clip_slots(cfg) } else { per_eye.len() };
+            clip_frames.saturating_sub(trim_in_frame as usize)
+        }
+    };
+
     // Inline audio passthrough (must be attached before the first frame).
-    // The audio window is clipped to the video's expected length: per_eye
-    // covers the whole chain when stabilizing; otherwise (empty per_eye)
-    // probe the chain — per_eye.len() would clip the audio to nothing.
+    // The audio window is clipped to the video's expected length.
     let one_pass_audio_tmp = if one_pass {
-        let total_video_frames = if per_eye.is_empty() { clip_slots(cfg) } else { per_eye.len() };
-        let dur = trim_out_frame
-            .map(|o| (o.saturating_sub(trim_in_frame)) as f64 * dt)
-            .unwrap_or((total_video_frames.saturating_sub(trim_in_frame as usize)) as f64 * dt);
+        let dur = planned_frames as f64 * dt;
         let (asrc, atmp, aoff) = stereo_audio_source(cfg, trim_in_frame as f64 * dt, dur);
         if let Err(e) = encoder.attach_audio_passthrough(
             &asrc, aoff, dur,
@@ -3974,9 +3982,7 @@ fn run_eac_frames<F: EacFeed>(
     let t_start = std::time::Instant::now();
     let mut frame_idx: u32 = trim_in_frame; // absolute source frame index (post-seek)
     let mut written: u64 = 0;
-    let total_est = trim_out_frame
-        .map(|o| (o.saturating_sub(trim_in_frame)) as u64)
-        .unwrap_or(per_eye.len() as u64);
+    let total_est = planned_frames as u64;
 
     while let Some(frame) = feed.pull(pipeline)? {
         if cancel.load(Ordering::SeqCst) {
