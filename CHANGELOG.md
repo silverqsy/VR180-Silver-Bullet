@@ -310,6 +310,16 @@ picture, the order of the eyes and the stabilization were right with the
   the picture does. An export that runs to its end is the file it was
   before.
 
+### Export: the progress of a GoPro `.360` export
+
+- **The bar counts the frames that will be written.** A `.360` clip
+  exported from an in point with no out point set showed its progress
+  against the whole clip's length: the percentage ran low and the time
+  left ran high. With Stabilization and rolling-shutter correction both
+  off, the bar stayed at 0 % and stated no time left. On a Mac, and on
+  Windows where an export ran on the CPU (also in 2.6.0). It counts the
+  frames from the in point to the clip's end now.
+
 ## 2.6.0 — 2026-11-24
 
 ### Insta360 X6: raw video

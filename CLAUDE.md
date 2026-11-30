@@ -6332,9 +6332,39 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
         file is byte for byte the file the build before wrote.
       - Pipeline tests 327 pass (the 13 ignored ones were not run for
         this); the same 59 warnings; the app builds.
-    - **Not done.** Not stopped from the app's own Stop button (the
-      harness sets the same cancel flag the button sets). A joined run is
-      not touched: a stopped run joins nothing.
+    - **Checked again from the main checkout, and from the app (the same
+      day).** The build before against this one, through the harness: 14
+      exports stopped after 45 frames or after one (both CUDA arms, the
+      readback feeds, the portable loop; NVENC at 10 and 8 bits, libx265,
+      ProRes; an Osmo clip, the dropped-frame X6 clip, the `.360` clip with
+      and without an out point) have the same video packets and sound that
+      ends within a packet of the picture (one frame: one or two packets),
+      and seven of them decode end to end; six that ran to their end are
+      the same files byte for byte. The 61 exports of the A/B set are
+      byte-identical per stream to the stored set, with the same 38
+      engagements; of the 24 `.360` cases the three stopped ones differ, in
+      their sound alone. Tests: braw 6, core 63, fisheye 92, gui 96,
+      pipeline 339 of 340 with the GPU ones (the fingerprint tool). FROM
+      THE APP'S OWN STOP BUTTON, the `.360` clip from an in point at 80 s
+      with no out point, 8192 × 4096: through the CUDA arm 352 frames,
+      11.733 s of picture, sound to 11.733 s (550 packets; its window ran
+      to 172.2 s); as ProRes through the shared encoder 346 frames,
+      11.533 s, sound to 11.541 s. Both decode end to end.
+    - **The progress total of the shared `.360` loop** (seen in that run:
+      "108 / 7566" as ProRes where the CUDA arm said "131 / 5166").
+      `run_eac_frames` reported, for an export with no out point, the
+      number of poses: the whole clip's frames whatever the in point, and
+      0 with stabilization and rolling-shutter correction off, a bar that
+      stays at 0 % and states no time left. The Mac's arm and the portable
+      loop did so in 2.6.0; item 63 put the Windows ProRes and software
+      exports on that loop. One count now, `planned_frames` (to the out
+      point, or the clip's length less the in point, the clip probed where
+      there are no poses), for the one-pass sound's window and for the
+      total. Measured: 0 to 5166 and 7566 through the feed and the portable
+      loop; in the app with stabilization on "105 / 5166" where it said
+      7566; the 24 `.360` cases byte-identical per stream before and after.
+    - **Not done.** A joined run is not touched: a stopped run joins
+      nothing.
     - **MAC SIDE.** `encode.rs` is shared and was not compiled on a Mac:
       `AudioPace` / `AudioDue` / `log_inline_audio` (plain Rust),
       `H265Encoder::pump_audio` in place of `pump_audio_until`, called
@@ -6347,7 +6377,9 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       be the same bytes (video packets permitting: the hardware encoder
       there is not repeatable, the audio packets are); and one export
       stopped part-way, whose sound should end within a packet of its
-      picture.
+      picture. The progress total (the bullet above it) is plain Rust in
+      the shared `.360` loop, no gate: a `.360` export with no out point
+      shows the frames it will write there too.
 
 27. **2.5.5 release (2026-11-07, Mac) — PUBLISHED: tag `v2.5.5` @ `90f11b7`
    (`gh release edit v2.5.5 --draft=false --latest`; assets = DMG + mac app
