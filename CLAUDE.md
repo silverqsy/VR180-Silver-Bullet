@@ -6045,6 +6045,104 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       matrix; it and `dng_still_check_win` name the still's kind, preset
       and Overrides as `StillExportConfig` has them now.
 
+62. **A PC whose GPU is not NVIDIA's (2026-11-30, Windows box; UNRELEASED).**
+    Reported: a user with an AMD card gets an error processing `.insv`
+    clips. The user-facing text is in the CHANGELOG ("Windows: PCs with an
+    AMD or an Intel graphics card").
+    - **What it was.** With the encoder at Hardware, the default, an
+      export of a two-stream file or of a `.360` went to the arm that
+      hands frames to NVENC through CUDA whatever the machine was. The
+      CUDA bindings (`cudarc`) load `nvcuda.dll` at their first call and
+      PANIC when it is not there, and the first call was the first line of
+      both arms: the export worker died ("worker panicked"). Shown here
+      with the library hidden from the process; no AMD card was at hand.
+    - **One decision for the arm** (`fisheye_export.rs`, Windows).
+      `Machine::of(pipeline)`: Vulkan, P010, CUDA, the two switches.
+      `ArmAsk::of(cfg, mono)`: what of an export decides. `fisheye_arms`
+      and `eac_arms` are pure functions of the two (tests `arm_tests`): the
+      CUDA arms only with `Machine::cuda`, which is an NVIDIA GPU
+      (`gpu::GpuVendor`, `Device::vendor`) whose library loads and opens a
+      device (`nvenc_cuda::available`: a `LoadLibrary` of the names the
+      bindings look for, then the bindings, asked once). Both CUDA arms ask
+      it again at their head. Without CUDA the same exports ride the
+      readback arms (the `.360` arm's readback tail now also for NVENC).
+    - **Hardware is the GPU's own encoder.** `EncoderBackend` has
+      `HevcAmf` and `HevcQsv` beside `HevcNvenc`. An export configuration
+      still says `HevcNvenc` for "hardware" (the app does not know the
+      pipeline's machine), and `export_fisheye` / `export_eac` settle it
+      first thing (`settle_hardware_encoder` → `EncoderBackend::
+      hardware_h265(vendor)`). `open_h265_encoder` goes down
+      `EncoderBackend::h265_ladder`: the encoder asked for, the other two
+      hardware ones, then libx265; `stepped_down_note` is what the export
+      bar says (NVENC's two old texts are kept). Both new encoders take
+      P010 at 10 bits and NV12 at 8, so they ride the plane feed; their
+      options are set with `try_opt`, which passes over one a build does
+      not know. In the app: `export_options::set_hardware_h265` at launch,
+      the Format window says Hardware (NVENC | AMF | Quick Sync), and
+      `hw_h265_side_limit` holds a lens frame to 8192 for NVENC alone
+      (another maker's limit is not known here).
+    - **The import answers.** `import_d3d11_handle_to_wgpu` returns a
+      `Result` where it had six `expect`s (and destroys what it made up to
+      the refusal); `import_rgba16` with it, `?` at its five call sites.
+      `VulkanImportCtx::from_wgpu` hands a context out only where
+      `import_works`: the driver lists `VK_KHR_external_memory_win32`
+      (calling the extension's function without it is a call into
+      nothing) and a 64 px RGBA16 texture, made as a converted eye's is,
+      imports. Once per adapter. Every caller already read `None` as
+      "decode to memory".
+    - **The decoder is asked.** `interop_windows::decoder_takes` asks a
+      D3D11 device what FFmpeg asks at the first frame: the profile is
+      listed, its surface format is written, a decoder of that frame size
+      can be made. Both attach functions call it
+      (`decoder_takes_stream`) and decline on a no, for HEVC 8 / 10 bit
+      4:2:0 and H.264; other streams are left to FFmpeg. Until now a no
+      came at the first frame, as a silent software decode INSIDE the
+      hardware context, which the zero-copy readers cannot use.
+      `enable_d3d11va_decode_on_adapter` asks for its adapter before it
+      measures memory, so a reason given earlier is not wiped. Answers on
+      this box (test `decoder_question_tests`): RTX 4090 10-bit HEVC up to
+      8192 square, Intel UHD 770 up to 16384 square, both refuse 65536.
+    - **Switches** (diagnostics): `VR180_NO_CUDA`, `VR180_GPU_VENDOR=
+      nvidia|amd|intel|other`, `VR180_NO_D3D11_IMPORT`,
+      `VR180_HW_DECODE_MAX_SIDE=<px>`. `WGPU_POWER_PREF=low` (eframe's own)
+      starts the app on the integrated GPU. The local export harness takes
+      `VR180_ADAPTER=<part of a name>`.
+    - **Verified.** Tests: braw 6, core 63, fisheye 92, gui 96, pipeline
+      334 of 335 with the GPU ones. On the NVIDIA GPU nothing moved: the 61
+      exports byte-identical per stream with the same 38 engagements, the
+      44 preview cases the same lines. The X6 export that crashed, by
+      switch: no CUDA → the readback arm, NVENC, the same bytes as the CUDA
+      arm writes; vendor amd → AMF does not open here (no AMD runtime),
+      NVENC writes the file and the bar says so; vendor intel → Quick
+      Sync, 10 and 8 bit: `hvc1`, Main 10 / Main, video range, Rec.709,
+      and the picture is NVENC's (signed difference within 0.12 of 255 at
+      10 bits, 0.03 at 8, mean |Δ| 0.9 and 1.2). THE WHOLE CHAIN ON THE
+      INTEL UHD 770 (its Vulkan driver, its decoder, Quick Sync): an X6
+      clip, an Osmo clip and a `.360` through the zero-copy arms, libx265,
+      ProRes and 8192 × 4096; the X6 picture is the NVIDIA chain's (mean
+      |Δ| 0.9). A refused import and a decoder that stops at 2304 px, by
+      switch: both exports are written through the portable loop with the
+      reason in the bar, and the three fallback previews (those two and
+      software decode) print the same lines. A 13120 × 6560 frame: AMF,
+      NVENC and Quick Sync all refuse, libx265 writes it. In the app: the
+      Format window says Hardware (AMF) with the vendor switch and
+      Hardware (Quick Sync) on the Intel adapter; there the X6 clip and
+      the `.360` preview on the zero-copy workers and Export selected
+      writes 8192 × 4096 through Quick Sync (75 frames in 17 s).
+    - **NOT verified: an AMD card.** `hevc_amf` has never opened here; its
+      options, its largest frame and whether AMD's Vulkan driver takes the
+      import are unknown. What is known is that each of them failing is a
+      working export. The AMD user's log (`%APPDATA%\VR180SilverBullet2.0\
+      vr180-gui.log`, the launch before it as `vr180-gui.prev.log`) will
+      say which encoder opened.
+    - **MAC SIDE.** Shared code: two variants of `EncoderBackend` (no
+      `match` on it in macOS-gated code; the three in shared code have
+      their arms), `gpu::GpuVendor`, `open_h265_encoder` as a ladder (one
+      rung for every encoder a Mac asks for), `settle_hardware_encoder`
+      (acts on `HevcNvenc` alone), and in the app the vendor set at launch
+      and the Format window's lines inside `if !cfg!(macos)`. Pull, build,
+      tests; no picture of a Mac's changes.
+
 27. **2.5.5 release (2026-11-07, Mac) — PUBLISHED: tag `v2.5.5` @ `90f11b7`
    (`gh release edit v2.5.5 --draft=false --latest`; assets = DMG + mac app
    zip + darwin-only `latest.json`, live at `releases/latest/download/latest.json`

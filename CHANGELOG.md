@@ -257,6 +257,36 @@ picture, the order of the eyes and the stabilization were right with the
   what the list says. A take without such a list, or with one that does
   not agree with its capture, is read frame by frame as before.
 
+### Windows: PCs with an AMD or an Intel graphics card
+
+- **An H.265 export no longer fails on a PC without an NVIDIA card.** With
+  the encoder at **Hardware**, the default, an export of a camera's
+  two-stream file (Insta360 `.insv`, DJI `.osv`) or of a GoPro `.360` went
+  straight to the path that hands frames to NVIDIA's encoder inside the
+  card's memory. On a PC with no NVIDIA driver that path stopped the export
+  with an error. It is taken now only on a PC whose graphics card is
+  NVIDIA's and whose driver answers; every other PC decodes and projects on
+  its own card and hands the finished frame to its own encoder.
+- **Hardware means the card's own encoder.** The Format window names it:
+  **Hardware (NVENC)** on an NVIDIA card, **Hardware (AMF)** on an AMD one,
+  **Hardware (Quick Sync)** on an Intel one. An encoder that does not open
+  for a frame (a frame larger than it takes, a driver that is too old)
+  gives way to another hardware encoder the PC has, and only then to the
+  software one (libx265), and the export bar says which one wrote the
+  file. Quick Sync was run on an Intel UHD 770: an Insta360 X6 clip, a DJI
+  Osmo 360 clip and a GoPro `.360` come out as the same picture as through
+  NVENC, at 8 and at 10 bits. AMD's encoder has not been run on an AMD card
+  yet; on a PC without one it steps down as described.
+- **A card that cannot share or decode a clip's frames says so and goes
+  on.** Two things the fast paths rest on are now asked of the card before
+  they are relied on, not found out at the first frame: that its driver
+  hands a decoded frame to the renderer without a copy, and that its video
+  decoder takes the clip's frame size (cards differ: one that decodes
+  3840 × 3840 may not take a 10K mode's 4912 × 4912). Where the answer is
+  no, the clip is decoded another way, slower, and the preview and the
+  export work; the export bar says why. Until now such a card froze the
+  preview or failed the export.
+
 ## 2.6.0 — 2026-11-24
 
 ### Insta360 X6: raw video
