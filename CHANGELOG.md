@@ -298,6 +298,18 @@ picture, the order of the eyes and the stabilization were right with the
   than the same trim on a Mac, and sound for one frame fewer than its
   picture. Every path counts the out point the same way now.
 
+### Export: stopping a run
+
+- **A stopped export's sound ends with its picture.** An export that is
+  stopped part-way keeps what it has written. Where the sound goes into the
+  file together with the picture (stereo sound, the default), that file
+  carried the sound of the whole stretch the export had been asked for:
+  a four-minute clip stopped after a second and a half came out as a file
+  players showed as four minutes long, its picture frozen after the first
+  second and a half (also in 2.6.0 and earlier). The sound now ends where
+  the picture does. An export that runs to its end is the file it was
+  before.
+
 ## 2.6.0 — 2026-11-24
 
 ### Insta360 X6: raw video

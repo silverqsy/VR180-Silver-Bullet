@@ -6233,10 +6233,11 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       (`export_fisheye_osv_gpu_resident`, `export_eac_gpu_resident`: the
       ring of CUDA-shared frames has no counterpart in the shared loops) and
       the `.360` zero-copy preview (`run_eac_zerocopy`).
-    - **Seen, left alone.** An export that is stopped keeps the sound of
-      its whole planned stretch (the one-pass mux writes what is left of it
-      when the file is closed): 1.5 s of picture with 252 s of sound in the
-      test. Every one-pass arm, both systems by reading.
+    - **Seen there, fixed the same day (item 64).** An export that is
+      stopped kept the sound of its whole planned stretch (the one-pass mux
+      wrote what was left of it when the file was closed): 1.5 s of picture
+      with 252 s of sound in the test. Every one-pass arm, both systems by
+      reading.
     - **MAC SIDE.** Shared code a Mac compiles changed in all three steps,
       none of it with a Mac compile. In `encode.rs`: `PlaneFrame::{Rgb48,
       Rgba64}`, `ExportEncoder::encode_frame_rgba64` (its `MvHevc` arm is
@@ -6253,6 +6254,100 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       named a function now gone, was taken out).
       Pull, build, tests, the stored export sets: no picture of a Mac's
       should move.
+
+64. **A stopped export's sound ends with its picture (2026-11-30, Windows
+    box; UNRELEASED).** The user-facing text is in the CHANGELOG ("Export:
+    stopping a run").
+    - **What it was.** A one-pass export (`one_pass_audio_eligible`: the
+      stereo track, muxed inline by the encoder) hands the encoder its
+      audio with a window: the PLANNED length, frames to write over the
+      rate. When the output was closed the audio left over was written to
+      the end of that window whatever the picture had come to. Stopped
+      after 45 frames, a `.360` clip with no out point was 1.5 s of picture
+      under 252 s of sound (11 819 packets), and players showed a 252 s
+      file with a frozen picture. Both muxers that write inline audio did
+      it (`H265Encoder::finish` in `encode.rs`, shared by every platform,
+      and its raw-FFI twin in `nvenc_cuda.rs`), so every one-pass arm on
+      both systems, since the first one-pass export (2.1.0). The two-pass
+      arms never did: their finalize cuts the sound to the frames written.
+    - **The rule** (`encode::AudioPace`, ONE definition that both muxers
+      ask: `due(out_s, window_s)` answers `Write` / `Wait` / `Over` for a
+      packet that starts at `out_s`): the sound never runs past the
+      picture. The picture's end is the frames handed to the encoder times
+      one frame of the encoder's time base (`picture_end_s`).
+      - *As the file is closed* (`Closing`): the sound ends at the
+        window's end, or at the picture's where that is more than half a
+        frame earlier (`sound_end_s`). Within half a frame the two are one
+        length worked out twice (frames over the clip's f32 rate, frames
+        times a rational frame time: a millionth of a second apart over
+        minutes at 29.97), and then the window decides, to the last bit as
+        before. A packet is in when it STARTS before the end, as at a
+        window's end, so the sound may outlast the picture by part of one
+        packet (21 ms of AAC).
+      - *While frames come* (`Running`): the audio was handed to the muxer
+        up to half a second ahead of the video packet just written
+        (`AUDIO_LEAD_S`), which alone would leave a stopped file with up
+        to that much sound past its picture. It is now also held at the
+        end of the frames handed over so far (all of which will be in the
+        file). The muxer writes packets in the order of their time stamps
+        whenever each stream has one waiting, so WHEN a packet is handed
+        over does not change the file: every export that ran to its end
+        is byte for byte the file it was (below).
+      - A picture that is short of its window for another reason (a source
+        that ends before the probe said it would) is closed the same way.
+        A picture LONGER than its window (an out point between two frames)
+        is closed by the window, as before.
+    - **Tests** (`encode::inline_audio_tests`, 5): the rule against the
+      old one for a packet at, just under and just over either end (eight
+      rates, nine lengths, the planned picture and longer ones); the
+      stopped cases; the lead and the hold while frames come; and two that
+      write files through the encoder (ProRes with a WAV muxed inline): a
+      file stopped after 10 of 100 planned frames holds the source's sound
+      up to its picture's end and no more, a file that ran to its end the
+      sound of its window. With the hold while frames come taken out, the
+      stopped file has 0.94 s of sound for 0.4 s of picture and that test
+      fails.
+    - **Measured** (RTX 4090, the local export harness, 3072 × 1536, the
+      build before against this one; per stream the packets' bytes at
+      ffprobe's pos / size and their timing, and the whole file's md5).
+      - *Stopped after 45 frames*, 11 cases: the `.360` clip through its
+        CUDA arm (with no out point, and with one ten seconds after the in
+        point), through the readback feed as ProRes and as libx265, and
+        through the portable loop; the Osmo clip through its CUDA arm, the
+        readback feed (libx265, ProRes, NVENC at 8 bits) and the portable
+        loop (libx265; NVENC with an out point). Before: 1.5 s (0.9 s at
+        50 fps) of picture under 252.1 s, 37.6 s or 10.0 s of sound.
+        After: the same video packets, and sound to 1.515 s (71 packets)
+        and 0.917 s (43), or 1.506 / 0.904 s where a trim puts the first
+        packet a few ms in. Five of them were decoded end to end: no
+        error. The `.360` export stopped after 45 frames through the
+        portable loop is the same FILE, byte for byte, as the export of
+        that clip with its out point at 1.5 s.
+      - *Run to their end*, 15 cases (both CUDA arms; ProRes, libx265 and
+        8-bit NVENC through the readback feeds; the portable loop with
+        libx265 and NVENC; in points on and off a frame; no out point from
+        near the clip's end; and two where a packet starts exactly at the
+        window's end, 1.6 s at 30 and at 50 fps, which is in by the last
+        bit of a float: 76800 / 48000 comes to 1.5999999999999999): every
+        file is byte for byte the file the build before wrote.
+      - Pipeline tests 327 pass (the 13 ignored ones were not run for
+        this); the same 59 warnings; the app builds.
+    - **Not done.** Not stopped from the app's own Stop button (the
+      harness sets the same cancel flag the button sets). A joined run is
+      not touched: a stopped run joins nothing.
+    - **MAC SIDE.** `encode.rs` is shared and was not compiled on a Mac:
+      `AudioPace` / `AudioDue` / `log_inline_audio` (plain Rust),
+      `H265Encoder::pump_audio` in place of `pump_audio_until`, called
+      from `drain_packets` and `finish_inner`, which every Mac encode path
+      goes through (the VideoToolbox surface paths count their frame
+      before they send it, as the others do). No macOS-gated line changed.
+      To check there: it builds; `cargo test -p vr180-pipeline --lib
+      inline_audio` (the two file tests use `prores_ks` and a WAV, as the
+      join tests do); the stored export sets, whose one-pass files should
+      be the same bytes (video packets permitting: the hardware encoder
+      there is not repeatable, the audio packets are); and one export
+      stopped part-way, whose sound should end within a packet of its
+      picture.
 
 27. **2.5.5 release (2026-11-07, Mac) — PUBLISHED: tag `v2.5.5` @ `90f11b7`
    (`gh release edit v2.5.5 --draft=false --latest`; assets = DMG + mac app
