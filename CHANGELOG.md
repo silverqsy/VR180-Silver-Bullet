@@ -287,6 +287,17 @@ picture, the order of the eyes and the stabilization were right with the
   export work; the export bar says why. Until now such a card froze the
   preview or failed the export.
 
+### Windows: GoPro `.360` exports
+
+- **A clip exported with stabilization off has its sound.** A GoPro `.360`
+  clip exported with Stabilization and rolling-shutter correction both off
+  and no out point set came out with no sound track, as H.265 and as
+  ProRes (also in 2.6.0). It has its sound now.
+- **A trim ends on the same frame as on a Mac.** With an out point that
+  falls between two frames, a `.360` export on Windows wrote one frame more
+  than the same trim on a Mac, and sound for one frame fewer than its
+  picture. Every path counts the out point the same way now.
+
 ## 2.6.0 — 2026-11-24
 
 ### Insta360 X6: raw video

@@ -6143,6 +6143,117 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       and the Format window's lines inside `if !cfg!(macos)`. Pull, build,
       tests; no picture of a Mac's changes.
 
+63. **The Windows arms on the shared loops (2026-11-30, Windows box;
+    UNRELEASED).** Item 35 left three Windows-only frame loops beside the
+    shared ones: the D3D11 readback export
+    (`export_fisheye_osv_zerocopy_d3d11`), the D3D11 zero-copy preview
+    (`run_fisheye_zerocopy`) and the readback tail of the `.360` GPU arm.
+    Each is a feed of its shared loop now, as the Mac's zero-copy arms are.
+    Three commits: `4fe20db`, `8d11d47`, `08dcc1a`.
+    - **Fisheye export** (`fisheye_export.rs`). `D3d11Feed` (a `FrameFeed`:
+      the decoder on its thread, shared textures handed over) and
+      `D3d11Frame` (an `EyeFrame`: import, split of a one-stream frame,
+      `project_texture_eyes_16`) feed `run_fisheye_frames`; the arm's own
+      448 lines (trim, stabilization table, fill plan, audio, encode tails)
+      are gone. `FrameFeed::wide_only`: such a feed's frames are held on the
+      GPU at 16 bits and have no 8-bit pictures, so a readback of them goes
+      through the 16-bit chain whatever the output's depth, and the encoder
+      runs on its thread. `PlaneFrame` has `Rgb48` and `Rgba64` beside the
+      planes, so every readback goes through `EncodeStage::encode_planes`;
+      behind a `wide_only` feed the packed frame is the readback as it is
+      (`PlaneFeed::Rgba64`, `ExportEncoder::encode_frame_rgba64`): taking
+      the alpha out on the CPU cost a tenth to a third of a frame's time at
+      8192 × 4096. The imported textures are kept in the frame until it is
+      let go: dropped while the projection that reads them was in flight
+      they cost 2 ms a frame.
+    - **Preview** (`decoder.rs`). `D3d11Feed` there is a `PreviewFeed` of
+      the app's `run_fisheye_frames` (a second type of that name, in the
+      other crate): the decoder's thread with a generation per seek and the
+      decode forward to the seek's own frame, the import as a frame is taken
+      into hand, a replaced frame kept until two more have come.
+      `run_fisheye_zerocopy`, `FrameHold` and `retire_frame` are gone (520
+      lines). What a Windows zero-copy preview gained: the stabilization
+      sliders act on the frame on screen at once (the old loop built its
+      table when the clip opened).
+    - **`.360` export.** `D3d11EacFeed` / `D3d11EacFrame` feed
+      `run_eac_frames` (`EacFeed::wide_only`, a 16-bit readback branch in
+      that loop, its encoder on a thread). The feed drops a seek's run-in on
+      the decoder's thread, since that loop counts frames from its in
+      point. `export_eac_gpu_resident` is NVENC through CUDA and nothing
+      else (`Tail`, `EncFrame`, `ZcFeed` and the readback thread are gone).
+    - **Shared by the feeds.** `DecodeAhead<T>`: the decoder thread of both
+      Windows export feeds (three frames ahead, a decode failure fails the
+      export, a stop does not). `read_back_composed`: one function composes
+      a frame in the encoder's layout and reads it back, for both readback
+      loops (`PlaneFeed` is a module-level enum). `warm_prores_gpu_encoder`.
+      `clip_slots`: a clip's length in frames, where three places probed
+      it.
+    - **What a `.360` export on Windows writes differently** (the three
+      rules of `run_eac_frames`, which the Mac's arm and the portable loop
+      already went by; the CUDA arm was given the same three, so every
+      `.360` arm agrees):
+      (1) **A clip exported with stabilization and rolling-shutter
+      correction off and no out point had NO SOUND** through the GPU arms
+      (NVENC, ProRes, libx265; so in 2.6.0). The table of poses is empty
+      then, the arms took the clip's length from it, and the one-pass sound
+      was cut to nothing. The length is probed now (`clip_slots`).
+      (2) The out point by frame number (`round(t_out × fps)`), not "the
+      last frame that starts before it": for an out point between two
+      frames Windows wrote one frame more than a Mac, with sound for one
+      frame fewer than its picture.
+      (3) One-pass sound starts at the first frame's own time, not at the
+      in point as typed (up to half a frame earlier).
+    - **Verified** (RTX 4090 unless said). The 61 exports of the A/B set
+      byte-identical per stream to the stored set after each export step,
+      with the same 38 engagements of a fast arm. The 44 preview-probe cases
+      print the stored lines, 23 of them through the new preview feed. 24
+      `.360` cases, the build before against this one (libx265 8 and 10 bit,
+      ProRes, NVENC without CUDA, Quick Sync 8 and 10 bit, trims on and off
+      a keyframe, disc, lens frame, ambisonic sound, the tone stage, the
+      encoder in line, the CUDA arm): 19 byte-identical per stream; the
+      five that differ are the three with no out point (now with their
+      sound: 11 819 packets where there were none) and the two with an out
+      point between frames (12 frames where there were 13). Speed, before
+      against after, 8192 × 4096: fisheye NVENC 8 bit 9.4 / 9.6 fps, NVENC
+      10 bit through the readback 22.0 / 21.8, libx265 2.0 / 2.0, ProRes
+      16.9 / 16.9; `.360` ProRes 17.7 / 17.7, NVENC through the readback
+      21.5 / 21.5, Quick Sync 7.4 / 7.4, the CUDA arm 24.9 / 24.9. Tests:
+      braw 6, core 63, fisheye 92, gui 96, pipeline 334 of 335 (the
+      fingerprint tool); the app crate's warnings are the same 40. In the
+      app, on the RTX 4090 and on the Intel UHD 770: an X6 clip plays on
+      the new preview feed at its cadence (render 3.5 to 4.3 ms a frame),
+      goes back to its in point at its out point, plays on from a click past
+      the out point, and a stabilization slider moved while paused draws
+      the frame again. A `.360` clip exported from the app as ProRes
+      through the feed (45 frames at 8192 × 4096 in 3.3 s, with its
+      sound), and with stabilization and rolling-shutter correction off
+      and no out point through the CUDA arm and through the feed: 66
+      frames each, each with its sound to the clip's end.
+    - **Still Windows-only loops:** the two CUDA arms
+      (`export_fisheye_osv_gpu_resident`, `export_eac_gpu_resident`: the
+      ring of CUDA-shared frames has no counterpart in the shared loops) and
+      the `.360` zero-copy preview (`run_eac_zerocopy`).
+    - **Seen, left alone.** An export that is stopped keeps the sound of
+      its whole planned stretch (the one-pass mux writes what is left of it
+      when the file is closed): 1.5 s of picture with 252 s of sound in the
+      test. Every one-pass arm, both systems by reading.
+    - **MAC SIDE.** Shared code a Mac compiles changed in all three steps,
+      none of it with a Mac compile. In `encode.rs`: `PlaneFrame::{Rgb48,
+      Rgba64}`, `ExportEncoder::encode_frame_rgba64` (its `MvHevc` arm is
+      macOS-gated, written as `encode_frame_rgb48`'s is). In
+      `run_fisheye_frames`: `FrameFeed::wide_only` (false for every feed a
+      Mac has), and the 10-bit readback (the software encoders' route on a
+      Mac) is `read_back_composed` then `encode_planes(PlaneFrame::Rgb48)`
+      where it called `encode_frame_rgb48` itself. In `run_eac_frames`: the
+      encoder is an `EncodeStage` (in line for every feed a Mac has), so
+      the two macOS-gated surface calls take `&mut encoder` by deref, as
+      the fisheye loop's do; `EacFeed::wide_only`; the clip's length from
+      `clip_slots`. No macOS-gated item was edited besides that one arm
+      (in `decoder.rs` a leftover three-line comment above `VtFeed`, which
+      named a function now gone, was taken out).
+      Pull, build, tests, the stored export sets: no picture of a Mac's
+      should move.
+
 27. **2.5.5 release (2026-11-07, Mac) — PUBLISHED: tag `v2.5.5` @ `90f11b7`
    (`gh release edit v2.5.5 --draft=false --latest`; assets = DMG + mac app
    zip + darwin-only `latest.json`, live at `releases/latest/download/latest.json`
