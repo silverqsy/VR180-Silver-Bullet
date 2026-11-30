@@ -1428,6 +1428,15 @@ impl ExportEncoder {
         }
     }
 
+    /// See [`H265Encoder::encode_frame_rgba64`].
+    pub fn encode_frame_rgba64(&mut self, rgba64le: &[u8]) -> Result<()> {
+        match self {
+            Self::Ffmpeg(e) => e.encode_frame_rgba64(rgba64le),
+            #[cfg(target_os = "macos")]
+            Self::MvHevc(_) => Err(mvhevc_wrong_feed("an RGBA64 frame")),
+        }
+    }
+
     /// See [`H265Encoder::wants_p010`].
     pub fn wants_p010(&self) -> bool {
         match self {
@@ -1496,12 +1505,19 @@ impl ExportEncoder {
     }
 }
 
-/// One frame as the planes a GPU compose read back, 10 bits in the top of
-/// 16: P010 (4:2:0, for [`H265Encoder::encode_frame_p010`]) or P210 (4:2:2,
-/// for [`H265Encoder::encode_frame_yuv422p10_msb`]).
+/// One frame as a readback hands it to the encoder: the planes a GPU
+/// compose wrote, 10 bits in the top of 16, P010 (4:2:0, for
+/// [`H265Encoder::encode_frame_p010`]) or P210 (4:2:2, for
+/// [`H265Encoder::encode_frame_yuv422p10_msb`]); or the composed picture as
+/// packed 16-bit RGB (for [`H265Encoder::encode_frame_rgb48`]), or the same
+/// with the alpha the GPU's texture has left in (for
+/// [`H265Encoder::encode_frame_rgba64`]: no pass over the frame to take it
+/// out).
 pub enum PlaneFrame {
     P010 { y: Vec<u8>, uv: Vec<u8> },
     P210 { y: Vec<u8>, uv: Vec<u8> },
+    Rgb48(Vec<u8>),
+    Rgba64(Vec<u8>),
 }
 
 enum PlaneJob {
@@ -1516,6 +1532,8 @@ fn encode_planes(encoder: &mut ExportEncoder, frame: &PlaneFrame, copies: u64) -
         match frame {
             PlaneFrame::P010 { y, uv } => encoder.encode_frame_p010(y, uv)?,
             PlaneFrame::P210 { y, uv } => encoder.encode_frame_yuv422p10_msb(y, uv)?,
+            PlaneFrame::Rgb48(rgb) => encoder.encode_frame_rgb48(rgb)?,
+            PlaneFrame::Rgba64(rgba) => encoder.encode_frame_rgba64(rgba)?,
         }
     }
     Ok(())
