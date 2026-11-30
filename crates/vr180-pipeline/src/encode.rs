@@ -413,7 +413,8 @@ pub struct H265Encoder {
 
 /// State for muxing the source's audio inline with the encoded video.
 /// Packets are pulled from `a_in` and written, rebased onto the trim
-/// window, interleaved with the video in `drain_packets`/`finish`.
+/// window, interleaved with the video in `drain_packets`/`finish`, and
+/// never past the picture ([`AudioPace`]).
 struct AudioPassthrough {
     a_in: ffmpeg::format::context::Input,
     /// Source audio stream index, and the muxer's output audio stream.
@@ -430,6 +431,94 @@ struct AudioPassthrough {
     pending: Option<ffmpeg::Packet>,
     finished: bool,
     written: u64,
+}
+
+/// How far ahead of the video packet just written the inline audio is
+/// handed to the muxer, in seconds.
+const AUDIO_LEAD_S: f64 = 0.5;
+
+/// What the inline-audio pump does with the next packet of the source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AudioDue {
+    /// It goes into the file now.
+    Write,
+    /// It is kept for a later call.
+    Wait,
+    /// It and everything after it stay out of the file.
+    Over,
+}
+
+/// Where the picture is when the inline audio of a one-pass export is
+/// pumped, and with it how far the audio may go. Times are seconds on the
+/// output's clock, 0 at the start of the audio's window.
+///
+/// The rule, ONE for the two muxers that write inline audio (the encoder
+/// here and the CUDA/NVENC one, `nvenc_cuda.rs`): **the sound never runs
+/// past the picture**. The window handed over with the audio is the
+/// export's PLANNED length; an export that is stopped (or whose source ends
+/// early) has a shorter picture, and its sound ends with that picture, not
+/// with the plan. A packet is in the file when it STARTS before the end, as
+/// at the window's end.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AudioPace {
+    /// Frames are still coming. `video_s`: the time of the video packet
+    /// just written. `picture_end_s`: where the frames handed to the
+    /// encoder so far end (each of them will be in the file).
+    Running { video_s: f64, picture_end_s: f64 },
+    /// The output is being closed: every frame is in, the picture ends at
+    /// `picture_end_s`, and one frame lasts `frame_s`.
+    Closing { picture_end_s: f64, frame_s: f64 },
+}
+
+impl AudioPace {
+    /// Where the sound of a closed file ends: the window's end, or the
+    /// picture's where that is earlier. A picture within half a frame of
+    /// the window's end IS the planned one (the two ends are the same
+    /// number worked out twice), and then the window's end decides, to the
+    /// last bit as it always did: an export that ran to its end writes the
+    /// audio packets it wrote before this rule.
+    pub(crate) fn sound_end_s(window_s: f64, picture_end_s: f64, frame_s: f64) -> f64 {
+        if picture_end_s < window_s - 0.5 * frame_s { picture_end_s } else { window_s }
+    }
+
+    /// What becomes of an audio packet that starts at `out_s`, in a window
+    /// of `window_s`.
+    pub(crate) fn due(self, out_s: f64, window_s: f64) -> AudioDue {
+        match self {
+            Self::Running { video_s, picture_end_s } => {
+                if out_s >= window_s {
+                    AudioDue::Over                                  // past trim_out
+                } else if out_s > video_s + AUDIO_LEAD_S || out_s >= picture_end_s {
+                    // Not due yet; or due by the lead, but past the frames
+                    // there are so far: were the export stopped now, it
+                    // would outlast the picture.
+                    AudioDue::Wait
+                } else {
+                    AudioDue::Write
+                }
+            }
+            Self::Closing { picture_end_s, frame_s } => {
+                if out_s >= Self::sound_end_s(window_s, picture_end_s, frame_s) {
+                    AudioDue::Over
+                } else {
+                    AudioDue::Write
+                }
+            }
+        }
+    }
+}
+
+/// The closing log line of an output with inline audio: how many packets
+/// went in, and where the sound was ended with the picture, that it was.
+pub(crate) fn log_inline_audio(written: u64, window_s: f64, picture_end_s: f64, frame_s: f64) {
+    let end_s = AudioPace::sound_end_s(window_s, picture_end_s, frame_s);
+    if end_s < window_s {
+        tracing::info!(
+            "one-pass audio: {written} packets muxed inline; the sound ends with the picture \
+             at {end_s:.3} s (the window ran to {window_s:.3} s)");
+    } else {
+        tracing::info!("one-pass audio: {written} packets muxed inline");
+    }
 }
 
 /// Which `encode_*` entry point this encoder was configured for.
@@ -847,17 +936,30 @@ impl H265Encoder {
         Ok(true)
     }
 
-    /// Write source audio packets due by `video_time_s` (output-timeline
-    /// seconds), interleaving with the encoded video so the muxer buffer
-    /// stays bounded. `f64::INFINITY` flushes all remaining audio.
-    fn pump_audio_until(&mut self, video_time_s: f64) -> Result<()> {
+    /// One frame's time on the output's clock, in seconds.
+    fn frame_s(&self) -> f64 {
+        self.time_base.numerator() as f64 / self.time_base.denominator() as f64
+    }
+
+    /// Where the picture ends so far, in seconds on the output's clock: the
+    /// frames handed to the encoder, each one frame long.
+    fn picture_end_s(&self) -> f64 {
+        self.frame_count as f64 * self.frame_s()
+    }
+
+    /// Write the source audio packets that are due at `pace` (see
+    /// [`AudioPace`]): while frames are coming, those up to a little ahead
+    /// of the video, interleaving with it so the muxer buffer stays
+    /// bounded; as the output is closed, the rest up to the end of the
+    /// sound.
+    fn pump_audio(&mut self, pace: AudioPace) -> Result<()> {
         let mut ap = match self.audio.take() { Some(a) => a, None => return Ok(()) };
-        let r = self.pump_audio_inner(&mut ap, video_time_s);
+        let r = self.pump_audio_inner(&mut ap, pace);
         self.audio = Some(ap);
         r
     }
 
-    fn pump_audio_inner(&mut self, ap: &mut AudioPassthrough, until_s: f64) -> Result<()> {
+    fn pump_audio_inner(&mut self, ap: &mut AudioPassthrough, pace: AudioPace) -> Result<()> {
         if ap.finished { return Ok(()); }
         let in_per_s = ap.in_tb.numerator() as f64 / ap.in_tb.denominator() as f64;
         loop {
@@ -875,8 +977,11 @@ impl H265Encoder {
             let src_s = t as f64 * in_per_s;
             if src_s < ap.offset_s - 1e-6 { continue; }        // before trim_in → drop
             let out_s = src_s - ap.offset_s;
-            if out_s >= ap.dur_s { ap.finished = true; return Ok(()); } // past trim_out
-            if out_s > until_s + 0.5 { ap.pending = Some(pkt); return Ok(()); } // not due yet
+            match pace.due(out_s, ap.dur_s) {
+                AudioDue::Over => { ap.finished = true; return Ok(()); }
+                AudioDue::Wait => { ap.pending = Some(pkt); return Ok(()); }
+                AudioDue::Write => {}
+            }
             if let Some(pts) = pkt.pts() { pkt.set_pts(Some((pts - ap.off_ticks).max(0))); }
             if let Some(dts) = pkt.dts() { pkt.set_dts(Some((dts - ap.off_ticks).max(0))); }
             pkt.set_stream(ap.out_a_idx);
@@ -1243,8 +1348,9 @@ impl H265Encoder {
                     // One-pass audio: write source audio up to this video
                     // time so both streams interleave incrementally (no-op
                     // when no audio passthrough is attached).
-                    if let Some(v_time_s) = v_time_s {
-                        self.pump_audio_until(v_time_s)?;
+                    if let Some(video_s) = v_time_s {
+                        let picture_end_s = self.picture_end_s();
+                        self.pump_audio(AudioPace::Running { video_s, picture_end_s })?;
                     }
                 }
                 Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => break,
@@ -1362,11 +1468,14 @@ impl H265Encoder {
         self.encoder.send_eof()
             .map_err(|e| Error::Ffmpeg(format!("send_eof: {e}")))?;
         self.drain_packets()?;
-        // Flush any audio past the last video packet's time (the trailing
-        // ~frame of audio) before the trailer. No-op without passthrough.
-        self.pump_audio_until(f64::INFINITY)?;
+        // The audio that is left, before the trailer: up to the end of its
+        // window, or of the picture where the export was stopped short of
+        // the window (the sound of a stopped export ends with its picture).
+        // No-op without passthrough.
+        let (picture_end_s, frame_s) = (self.picture_end_s(), self.frame_s());
+        self.pump_audio(AudioPace::Closing { picture_end_s, frame_s })?;
         if let Some(ap) = self.audio.as_ref() {
-            tracing::info!("one-pass audio: {} packets muxed inline", ap.written);
+            log_inline_audio(ap.written, ap.dur_s, picture_end_s, frame_s);
         }
         self.octx.write_trailer()
             .map_err(|e| Error::Ffmpeg(format!("write_trailer: {e}")))?;
@@ -2347,4 +2456,231 @@ mod rgb_to_yuv_tests {
     /// which swscale does not round quite evenly (0.66, a mean of -0.28).
     const SOFTWARE_FEED_TOLERANCE: f64 = 0.7;
 
+}
+
+#[cfg(test)]
+mod inline_audio_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// What the pump did with a packet before the picture had a say: in the
+    /// file when it starts inside the window.
+    fn by_the_window_alone(out_s: f64, window_s: f64) -> AudioDue {
+        if out_s >= window_s { AudioDue::Over } else { AudioDue::Write }
+    }
+
+    /// A number's neighbours in f64, `steps` of them to each side.
+    fn around(x: f64, steps: i64) -> Vec<f64> {
+        (-steps..=steps).map(|i| f64::from_bits((x.to_bits() as i64 + i) as u64)).collect()
+    }
+
+    #[test]
+    fn an_export_that_ran_to_its_end_is_closed_by_its_window() {
+        // The window as the export loops state it (frames over the clip's
+        // f32 rate) and the picture as the encoder counts it (frames times
+        // its rational frame time) are one length worked out twice: they
+        // differ in their last bits, and by a millionth of a second over
+        // minutes at 29.97. Whichever is the smaller, a packet at, just
+        // under or just over either end fares as the window alone says.
+        for fps in [23.976f32, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0] {
+            let (num, den) = approx_rational(fps);
+            let frame_s = den as f64 / num as f64;
+            for total in [1u64, 2, 45, 48, 80, 96, 1879, 7566, 216_000] {
+                let window_s = total as f64 / fps as f64;
+                // The planned picture, and one that came out a few frames
+                // longer (an out point between two frames).
+                for frames in [total, total + 1, total + 7] {
+                    let picture_end_s = frames as f64 * frame_s;
+                    let pace = AudioPace::Closing { picture_end_s, frame_s };
+                    assert_eq!(AudioPace::sound_end_s(window_s, picture_end_s, frame_s), window_s);
+                    let mut starts = around(window_s, 64);
+                    starts.extend(around(total as f64 * frame_s, 64));
+                    starts.extend([0.0, window_s * 0.5, window_s - 0.021, window_s + 0.021, window_s + 60.0]);
+                    for out_s in starts {
+                        assert_eq!(pace.due(out_s, window_s), by_the_window_alone(out_s, window_s),
+                            "{fps} fps, {total} planned, {frames} written, packet at {out_s}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stopped_export_is_closed_by_its_picture() {
+        // 45 frames of a 252.2 s clip at 30 fps: 1.5 s of picture.
+        let frame_s = 1.0 / 30.0;
+        let pace = AudioPace::Closing { picture_end_s: 45.0 * frame_s, frame_s };
+        let window_s = 7566.0 / 30.0;
+        assert_eq!(pace.due(0.0, window_s), AudioDue::Write);
+        assert_eq!(pace.due(1.4933, window_s), AudioDue::Write);   // starts inside the last frame
+        assert_eq!(pace.due(1.5, window_s), AudioDue::Over);
+        assert_eq!(pace.due(1.5147, window_s), AudioDue::Over);
+        assert_eq!(pace.due(200.0, window_s), AudioDue::Over);
+        // Stopped before its first frame: no picture, no sound.
+        let none = AudioPace::Closing { picture_end_s: 0.0, frame_s };
+        assert_eq!(none.due(0.0, window_s), AudioDue::Over);
+        // One frame short of the plan is short of it: the picture's end.
+        let one_short = AudioPace::Closing { picture_end_s: 7565.0 * frame_s, frame_s };
+        assert_eq!(one_short.due(7565.0 * frame_s + 0.001, window_s), AudioDue::Over);
+        assert_eq!(one_short.due(7565.0 * frame_s - 0.001, window_s), AudioDue::Write);
+    }
+
+    #[test]
+    fn while_frames_come_the_sound_stays_inside_them() {
+        let frame_s = 1.0 / 30.0;
+        let window_s = 10.0;
+        // An encoder that hands a frame back at once: the packet of frame
+        // 44 (1.4667 s) with 45 frames in. The lead alone would let the
+        // audio run to 1.9667 s.
+        let pace = AudioPace::Running { video_s: 44.0 * frame_s, picture_end_s: 45.0 * frame_s };
+        assert_eq!(pace.due(1.4933, window_s), AudioDue::Write);
+        assert_eq!(pace.due(1.5, window_s), AudioDue::Wait);
+        assert_eq!(pace.due(1.9, window_s), AudioDue::Wait);
+        // An encoder that holds frames back (40 in, the packet of frame 3
+        // out): the lead decides, as it did.
+        let held = AudioPace::Running { video_s: 3.0 * frame_s, picture_end_s: 40.0 * frame_s };
+        assert_eq!(held.due(3.0 * frame_s + AUDIO_LEAD_S, window_s), AudioDue::Write);
+        assert_eq!(held.due(3.0 * frame_s + AUDIO_LEAD_S + 0.001, window_s), AudioDue::Wait);
+        // The window's end is the end, whatever the picture.
+        assert_eq!(pace.due(window_s, window_s), AudioDue::Over);
+        assert_eq!(held.due(window_s + 1.0, window_s), AudioDue::Over);
+    }
+
+    // ── Files written through the encoder ───────────────────────────────
+
+    const FPS: f32 = 25.0;
+    const RATE: u32 = 48_000;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vr180_inline_audio_{tag}_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A 16-bit stereo WAV of a tone.
+    fn write_tone(path: &Path, seconds: f64) {
+        let n = (seconds * RATE as f64).round() as u32;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + n * 4).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&RATE.to_le_bytes());
+        wav.extend_from_slice(&(RATE * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(n * 4).to_le_bytes());
+        for i in 0..n {
+            let v = ((std::f32::consts::TAU * 440.0 * i as f32 / RATE as f32).sin() * 16384.0) as i16;
+            wav.extend_from_slice(&v.to_le_bytes());
+            wav.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(path, wav).unwrap();
+    }
+
+    /// Where each packet of a file's first audio stream starts and ends, in
+    /// seconds, and the packets' bytes one after the other.
+    fn sound_of(path: &Path) -> (Vec<(f64, f64)>, Vec<u8>) {
+        let mut ictx = ffmpeg::format::input(path).unwrap();
+        let (index, tb) = ictx.streams()
+            .find(|s| s.parameters().medium() == ffmpeg::media::Type::Audio)
+            .map(|s| (s.index(), s.time_base()))
+            .expect("an audio stream");
+        let per_s = tb.numerator() as f64 / tb.denominator() as f64;
+        let (mut spans, mut bytes) = (Vec::new(), Vec::new());
+        for (stream, packet) in ictx.packets() {
+            if stream.index() != index { continue; }
+            let start = packet.pts().or(packet.dts()).unwrap() as f64 * per_s;
+            spans.push((start, start + packet.duration() as f64 * per_s));
+            bytes.extend_from_slice(packet.data().unwrap_or(&[]));
+        }
+        (spans, bytes)
+    }
+
+    /// How many video packets a file holds.
+    fn frames_of(path: &Path) -> usize {
+        let mut ictx = ffmpeg::format::input(path).unwrap();
+        let index = ictx.streams()
+            .find(|s| s.parameters().medium() == ffmpeg::media::Type::Video)
+            .map(|s| s.index())
+            .expect("a video stream");
+        ictx.packets().filter(|(stream, _)| stream.index() == index).count()
+    }
+
+    /// `frames` grey frames with the first `window_s` seconds of `sound`
+    /// muxed inline: an export planned to be `window_s` long that wrote
+    /// `frames` frames.
+    fn export(dir: &Path, name: &str, sound: &Path, window_s: f64, frames: usize) -> PathBuf {
+        let out = dir.join(format!("{name}.mov"));
+        let mut encoder = H265Encoder::create_with_bit_depth(&out, 64, 64, FPS, 0, EncoderBackend::ProResKs, 10, 0).unwrap();
+        assert!(encoder.attach_audio_passthrough(sound, 0.0, window_s).unwrap());
+        let rgb = vec![96u8; 64 * 64 * 3];
+        for _ in 0..frames {
+            encoder.encode_frame(&rgb).unwrap();
+        }
+        encoder.finish().unwrap();
+        out
+    }
+
+    /// How many samples of the source's sound an output holds when its
+    /// sound ends at `end_s`: the source's packets that start before it.
+    fn samples_before(source: &[(f64, f64)], end_s: f64) -> usize {
+        let whole = source.iter().filter(|(start, _)| *start < end_s).map(|(start, end)| end - start).sum::<f64>();
+        (whole * RATE as f64).round() as usize
+    }
+
+    #[test]
+    fn a_stopped_file_has_the_sound_of_its_picture() {
+        crate::decode::init();
+        let dir = scratch("stopped");
+        let wav = dir.join("tone.wav");
+        write_tone(&wav, 6.0);
+        let (source, source_bytes) = sound_of(&wav);
+        // The source comes in packets well under the half second the audio
+        // leads the video by (else the lead could not show).
+        assert!(source.len() > 20 && source.iter().all(|(a, b)| b - a < 0.1), "{} packets", source.len());
+
+        // Planned: 4 s (100 frames). Stopped after 10 frames: 0.4 s.
+        let stopped = export(&dir, "stopped", &wav, 4.0, 10);
+        assert_eq!(frames_of(&stopped), 10);
+        let (_, bytes) = sound_of(&stopped);
+        // Its sound is the source's up to the picture's end: the packets
+        // that start before it, no more (the lead would add half a second,
+        // the window 3.6 s).
+        let want = samples_before(&source, 0.4);
+        assert!(want >= (0.4 * RATE as f64) as usize && want < (0.5 * RATE as f64) as usize, "{want}");
+        assert_eq!(bytes.len(), want * 4);
+        assert!(bytes[..] == source_bytes[..bytes.len()]);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_file_that_ran_to_its_end_has_the_sound_of_its_window() {
+        crate::decode::init();
+        let dir = scratch("whole");
+        let wav = dir.join("tone.wav");
+        write_tone(&wav, 6.0);
+        let (source, source_bytes) = sound_of(&wav);
+        // Planned and written: 4 s, 100 frames; then a picture one frame
+        // longer than the plan, which the window still closes.
+        for (name, frames) in [("planned", 100), ("longer", 101)] {
+            let out = export(&dir, name, &wav, 4.0, frames);
+            let (_, bytes) = sound_of(&out);
+            let want = samples_before(&source, 4.0);
+            assert_eq!(bytes.len(), want * 4, "{name}");
+            assert!(bytes[..] == source_bytes[..bytes.len()], "{name}");
+        }
+        // A source that ends before the window does: all of it.
+        let short = dir.join("short.wav");
+        write_tone(&short, 1.0);
+        let (_, short_bytes) = sound_of(&short);
+        let out = export(&dir, "short", &short, 4.0, 100);
+        assert!(sound_of(&out).1 == short_bytes);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

@@ -19,6 +19,7 @@
 
 #![cfg(target_os = "windows")]
 
+use crate::encode::{AudioDue, AudioPace};
 use crate::interop_windows::VulkanImportCtx;
 use crate::{Error, Result};
 use ash::vk;
@@ -159,7 +160,8 @@ pub struct CudaNvencEncoder {
 /// `encode.rs::AudioPassthrough` (same trim / rebase / video-paced pump
 /// semantics; keep them in lockstep). Packets are pulled from `a_in` and
 /// interleaved with the video, rebased onto the trim window
-/// `[offset_s, offset_s + dur_s)`.
+/// `[offset_s, offset_s + dur_s)`, and never past the picture
+/// (`encode.rs::AudioPace`, the rule both go by).
 struct InlineAudio {
     a_in: ffmpeg::format::context::Input,
     a_idx: usize,
@@ -453,19 +455,32 @@ impl CudaNvencEncoder {
             } else { None };
             ffmpeg::ffi::av_interleaved_write_frame(self.octx, pkt);
             ffmpeg::ffi::av_packet_unref(pkt);
-            if let Some(t) = v_time_s {
-                self.pump_audio(t)?;
+            if let Some(video_s) = v_time_s {
+                let picture_end_s = self.picture_end_s();
+                self.pump_audio(AudioPace::Running { video_s, picture_end_s })?;
             }
         }
         ffmpeg::ffi::av_packet_free(&mut pkt);
         Ok(())
     }
 
-    /// Write source audio packets due by `until_s` (output-timeline seconds),
-    /// interleaving with the encoded video so the muxer buffer stays bounded.
-    /// `f64::INFINITY` flushes all remaining audio. Same semantics as
-    /// `encode.rs::pump_audio_inner` — keep them in lockstep.
-    unsafe fn pump_audio(&mut self, until_s: f64) -> Result<()> {
+    /// One frame's time on the output's clock, in seconds.
+    fn frame_s(&self) -> f64 {
+        self.time_base.num as f64 / self.time_base.den as f64
+    }
+
+    /// Where the picture ends so far, in seconds on the output's clock: the
+    /// frames handed to the encoder, each one frame long.
+    fn picture_end_s(&self) -> f64 {
+        self.frame_count as f64 * self.frame_s()
+    }
+
+    /// Write the source audio packets that are due at `pace`, interleaving
+    /// with the encoded video so the muxer buffer stays bounded. Which
+    /// packets those are is `encode.rs`'s [`AudioPace`], the one rule for
+    /// both muxers; the rest is the twin of `encode.rs::pump_audio_inner` —
+    /// keep them in lockstep.
+    unsafe fn pump_audio(&mut self, pace: AudioPace) -> Result<()> {
         use ffmpeg::packet::Mut as _; // Packet::as_mut_ptr
         let octx = self.octx;
         let ap = match self.audio.as_mut() { Some(a) => a, None => return Ok(()) };
@@ -488,8 +503,11 @@ impl CudaNvencEncoder {
             let src_s = t as f64 * in_per_s;
             if src_s < ap.offset_s - 1e-6 { continue; }        // before trim_in → drop
             let out_s = src_s - ap.offset_s;
-            if out_s >= ap.dur_s { ap.finished = true; return Ok(()); } // past trim_out
-            if out_s > until_s + 0.5 { ap.pending = Some(pkt); return Ok(()); } // not due yet
+            match pace.due(out_s, ap.dur_s) {
+                AudioDue::Over => { ap.finished = true; return Ok(()); }
+                AudioDue::Wait => { ap.pending = Some(pkt); return Ok(()); }
+                AudioDue::Write => {}
+            }
             if let Some(pts) = pkt.pts() { pkt.set_pts(Some((pts - ap.off_ticks).max(0))); }
             if let Some(dts) = pkt.dts() { pkt.set_dts(Some((dts - ap.off_ticks).max(0))); }
             pkt.set_stream(ap.out_a_idx);
@@ -508,11 +526,14 @@ impl CudaNvencEncoder {
     pub fn finish(&mut self) -> Result<()> {
         unsafe {
             self.drain(true)?;
-            // Flush any audio past the last video packet's time (the trailing
-            // ~frame of audio) before the trailer. No-op without inline audio.
-            self.pump_audio(f64::INFINITY)?;
+            // The audio that is left, before the trailer: up to the end of
+            // its window, or of the picture where the export was stopped
+            // short of the window (the sound of a stopped export ends with
+            // its picture). No-op without inline audio.
+            let (picture_end_s, frame_s) = (self.picture_end_s(), self.frame_s());
+            self.pump_audio(AudioPace::Closing { picture_end_s, frame_s })?;
             if let Some(ap) = self.audio.as_ref() {
-                tracing::info!("one-pass audio: {} packets muxed inline", ap.written);
+                crate::encode::log_inline_audio(ap.written, ap.dur_s, picture_end_s, frame_s);
             }
             ffmpeg::ffi::av_write_trailer(self.octx);
             ffmpeg::ffi::avio_closep(&mut (*self.octx).pb);
