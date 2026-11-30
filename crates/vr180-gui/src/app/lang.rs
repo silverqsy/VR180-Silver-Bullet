@@ -232,7 +232,7 @@ pub(super) fn tr_zh(en: &'static str) -> &'static str {
         "Encoder" => "编码器",
         "10-bit (Main10)" => "10 位 (Main10)",
         "8-bit (Main)" => "8 位 (Main)",
-        "Hardware (NVENC)" => "硬件 (NVENC)",
+        "Hardware" => "硬件",
         "Software (libx265)" => "软件 (libx265)",
         "Camera baseline" => "相机基线",
         "None (no VR180 metadata)" => "无（不写入 VR180 元数据）",
@@ -363,6 +363,8 @@ pub(super) fn tr_zh(en: &'static str) -> &'static str {
             => "超过 8192 × 4096 时 Mac 的硬件 ProRes 编码器不接受该画幅——改用软件编码器（慢数倍）。",
         "Above 8192 × 4096 the file exceeds HEVC Level 6.2 — it encodes in hardware, but most players cannot decode it."
             => "超过 8192 × 4096 时文件超出 HEVC Level 6.2——可用硬件编码，但多数播放器无法解码。",
+        "Above 8192 pixels a side this GPU's hardware encoder may refuse the frame — the software encoder (libx265) then takes over, many times slower. The file also exceeds HEVC Level 6.2: most players cannot decode it."
+            => "任一边超过 8192 像素时这块显卡的硬件编码器可能不接受该画幅——届时改用软件编码器（libx265），慢很多倍。文件同时超出 HEVC Level 6.2：多数播放器无法解码。",
         "Above 8192 pixels a side the NVIDIA hardware encoder (NVENC) refuses the frame — the software encoder (libx265) takes over, many times slower. The file also exceeds HEVC Level 6.2: most players cannot decode it."
             => "任一边超过 8192 像素时 NVIDIA 硬件编码器（NVENC）不接受该画幅——改用软件编码器（libx265），慢很多倍。文件同时超出 HEVC Level 6.2，多数播放器无法解码。",
         "Blackmagic RAW colour controls need the clip probe's colour block — rebuild the helper (helpers/braw/build_braw.sh)."

@@ -2029,6 +2029,14 @@ pub(crate) fn try_enable_d3d11va_decode_n(
         tracing::debug!("av_hwdevice_ctx_create D3D11VA returned {ret}");
         return false;
     }
+    // The GPU's decoder takes this stream (codec, depth, frame size): asked
+    // now, because FFmpeg's own asking comes with the first frame, when a
+    // "no" is a silent software decode inside the hardware context.
+    // SAFETY: `hw_device` is the device made above, `dec_ctx` a live context.
+    if unsafe { crate::interop_windows::decoder_takes_stream(hw_device, dec_ctx.as_ptr()) }.is_err() {
+        unsafe { av_buffer_unref(&mut hw_device) };
+        return false;
+    }
     unsafe {
         let raw = dec_ctx.as_mut_ptr();
         (*raw).hw_device_ctx = hw_device;
@@ -2051,6 +2059,13 @@ pub(crate) fn enable_d3d11va_decode_on_adapter(
     use windows::Win32::Graphics::Direct3D11::ID3D11Device;
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1};
 
+    // No adapter to decode on (no import context was handed out): said
+    // before anything is measured, so that the reason the context gave for
+    // declining stands.
+    let wanted = luid.ok_or_else(|| Error::Ffmpeg(
+        "zero-copy requires a valid Vulkan adapter LUID".into()
+    ))?;
+
     // VRAM pre-flight — the same budget check `try_enable_d3d11va_decode_n`
     // carries, and for the same reason: the d3d11va pool commits LAZILY, so
     // `avcodec_open2` succeeds and the allocation only fails on the FIRST
@@ -2072,9 +2087,6 @@ pub(crate) fn enable_d3d11va_decode_on_adapter(
         }
     }
 
-    let wanted = luid.ok_or_else(|| Error::Ffmpeg(
-        "zero-copy requires a valid Vulkan adapter LUID".into()
-    ))?;
     let matches = |actual: windows::Win32::Foundation::LUID| {
         actual.LowPart.to_le_bytes() == wanted[..4]
             && actual.HighPart.to_le_bytes() == wanted[4..]
@@ -2137,6 +2149,13 @@ pub(crate) fn enable_d3d11va_decode_on_adapter(
         if let Err(e) = verified {
             av_buffer_unref(&mut hw_device);
             return Err(e);
+        }
+        // The adapter's decoder takes this stream: as in
+        // `try_enable_d3d11va_decode_n`, and here a "no" at the first frame
+        // would leave the zero-copy reader with no path at all.
+        if let Err(why) = crate::interop_windows::decoder_takes_stream(hw_device, dec_ctx.as_ptr()) {
+            av_buffer_unref(&mut hw_device);
+            return Err(Error::Ffmpeg(why));
         }
         let raw = dec_ctx.as_mut_ptr();
         (*raw).hw_device_ctx = hw_device;

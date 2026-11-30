@@ -28,6 +28,55 @@ use std::ffi::CString;
 use std::ptr;
 use wgpu::hal::api::Vulkan;
 
+// ── Is there a CUDA library to call? ───────────────────────────────────────
+
+/// Whether the CUDA library can be used on this machine: NVIDIA's driver
+/// library loads and a device opens. Asked once and kept; `Err` says why not.
+///
+/// The CUDA bindings load the library the first time one of their functions
+/// is called, and PANIC when it is not there (a PC without an NVIDIA
+/// driver: one with an AMD or an Intel GPU alone). Nothing else of this
+/// module may be reached before this has answered `Ok`. `VR180_NO_CUDA`
+/// answers no: a diagnostic, to take the paths such a machine takes.
+pub fn available() -> std::result::Result<(), String> {
+    static ANSWER: std::sync::OnceLock<std::result::Result<(), String>> = std::sync::OnceLock::new();
+    ANSWER
+        .get_or_init(|| {
+            if std::env::var_os("VR180_NO_CUDA").is_some() {
+                return Err("switched off (VR180_NO_CUDA)".into());
+            }
+            if !library_loads() {
+                return Err("no NVIDIA driver library on this machine (nvcuda.dll)".into());
+            }
+            // (The library is there, so the bindings will not panic; a
+            // machine whose driver is left over from another card still has
+            // no device to open.)
+            match std::panic::catch_unwind(|| cudarc::driver::CudaDevice::new(0).map(|_| ())) {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(format!("no CUDA device opens ({e:?})")),
+                Err(_) => Err("the CUDA library could not be loaded".into()),
+            }
+        })
+        .clone()
+}
+
+/// One of the library names the CUDA bindings look for loads.
+fn library_loads() -> bool {
+    use windows::core::w;
+    use windows::Win32::Foundation::FreeLibrary;
+    use windows::Win32::System::LibraryLoader::LoadLibraryW;
+    for name in [w!("cuda.dll"), w!("nvcuda.dll")] {
+        // SAFETY: a plain library load by name, released at once.
+        if let Ok(library) = unsafe { LoadLibraryW(name) } {
+            unsafe {
+                let _ = FreeLibrary(library);
+            }
+            return true;
+        }
+    }
+    false
+}
+
 // ── ffmpeg CUstream extraction (port from slr interop.rs) ──────────────────
 
 /// Extract ffmpeg's `CUstream` from its `AV_HWDEVICE_TYPE_CUDA` device buffer.

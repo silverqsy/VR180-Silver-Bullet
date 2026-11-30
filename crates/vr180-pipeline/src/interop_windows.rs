@@ -42,11 +42,11 @@ use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE, HMODULE, LUID
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_RESOURCE_MISC_SHARED,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_RESOURCE_MISC_SHARED,
     D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4, IDXGIResource1};
 
 /// Borrow the raw `ash::Device` backing a wgpu device, if wgpu is running on
@@ -119,13 +119,73 @@ impl VulkanImportCtx {
             // path, instead of the context refusing itself and dropping every
             // hybrid box to the portable path. The iterators still decline
             // when the LUID is unavailable or the adapter cannot be resolved.
-            Some(Self {
+            let ctx = Self {
                 instance,
                 physical_device,
                 device: ash_device,
                 ext_mem_win32,
-            })
+            };
+            // A context is handed out only where the import it is for works:
+            // every caller reads `None` as "decode to memory instead", which
+            // is a working path, and a failure found later (at the first
+            // frame) has none left.
+            ctx.import_works(device).ok().map(|()| ctx)
         }
+    }
+
+    /// Whether this GPU's Vulkan driver takes a shared D3D11 texture: the
+    /// extension is there and a small texture, made on the same adapter as
+    /// a decoder's would be, imports. Tried once per adapter and kept. `Err`
+    /// says why not (logged once, and kept as the reason hardware decode was
+    /// declined, which the export bar shows).
+    ///
+    /// `VR180_NO_D3D11_IMPORT` answers no: a diagnostic, to take the paths a
+    /// machine whose driver refuses the import takes.
+    fn import_works(&self, wgpu_device: &wgpu::Device) -> std::result::Result<(), String> {
+        static ANSWERS: std::sync::Mutex<Vec<([u8; 8], std::result::Result<(), String>)>> = std::sync::Mutex::new(Vec::new());
+        let luid = vulkan_device_luid(self).ok_or_else(|| "the GPU reports no adapter identifier".to_owned())?;
+        let mut answers = ANSWERS.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((_, answer)) = answers.iter().find(|(l, _)| *l == luid) {
+            return answer.clone();
+        }
+        let answer = self.try_import(wgpu_device, luid);
+        match &answer {
+            Ok(()) => tracing::info!("zero-copy decode: this GPU's Vulkan driver takes a shared D3D11 texture"),
+            Err(why) => {
+                tracing::warn!("zero-copy decode off on this GPU ({why}): frames are decoded to memory");
+                set_decline(Some(format!("this GPU's driver does not share decoded frames with the renderer ({why})")));
+            }
+        }
+        answers.push((luid, answer.clone()));
+        answer
+    }
+
+    fn try_import(&self, wgpu_device: &wgpu::Device, luid: [u8; 8]) -> std::result::Result<(), String> {
+        if std::env::var_os("VR180_NO_D3D11_IMPORT").is_some() {
+            return Err("switched off (VR180_NO_D3D11_IMPORT)".into());
+        }
+        // The extension's functions are loaded from the device: calling one
+        // the device does not have is a call into nothing.
+        // SAFETY: a plain property query on handles wgpu keeps alive.
+        let extensions = unsafe { self.instance.enumerate_device_extension_properties(self.physical_device) }
+            .map_err(|e| format!("its Vulkan extensions cannot be listed: {e}"))?;
+        let wanted = ash::khr::external_memory_win32::NAME;
+        if !extensions.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == wanted)) {
+            return Err("its Vulkan driver has no VK_KHR_external_memory_win32".into());
+        }
+        // The texture a decoded eye is handed over in (`P010Converter::convert`).
+        const SIDE: u32 = 64;
+        let shared = create_shared_texture(luid, SIDE, SIDE, DXGI_FORMAT_R16G16B16A16_UNORM, true, None)
+            .map_err(|e| format!("no shared D3D11 texture on its adapter: {e}"))?;
+        // SAFETY: `shared.handle` is a live NT handle of an RGBA16 texture of
+        // that size on this context's adapter.
+        let imported = unsafe {
+            import_d3d11_handle_to_wgpu(
+                wgpu_device, self, shared.handle, SIDE, SIDE,
+                wgpu::TextureFormat::Rgba16Unorm, vk::Format::R16G16B16A16_UNORM,
+            )
+        };
+        imported.map(|_| ()).map_err(|e| format!("a test import was refused: {e}"))
     }
 }
 
@@ -217,6 +277,21 @@ pub fn create_d3d11_test_texture(
     h: u32,
     rgba: &[u8],
 ) -> windows::core::Result<D3d11SharedTexture> {
+    create_shared_texture(luid, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, false, Some((rgba, w * 4)))
+}
+
+/// A texture of `format` on the adapter `luid` names, shared as an NT
+/// handle. `compute`: bound for a compute shader's output as well as for
+/// sampling, as the texture a converted eye is written to is. `init`: its
+/// first contents and their row pitch.
+fn create_shared_texture(
+    luid: [u8; 8],
+    w: u32,
+    h: u32,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    compute: bool,
+    init: Option<(&[u8], u32)>,
+) -> windows::core::Result<D3d11SharedTexture> {
     // SAFETY: direct D3D11/DXGI COM calls; every fallible call is `?`-checked
     // and out-params are initialised to `None` before use.
     unsafe {
@@ -248,20 +323,24 @@ pub fn create_d3d11_test_texture(
             Height: h,
             MipLevels: 1,
             ArraySize: 1,
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            BindFlags: if compute {
+                (D3D11_BIND_UNORDERED_ACCESS.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32
+            } else {
+                D3D11_BIND_SHADER_RESOURCE.0 as u32
+            },
             CPUAccessFlags: 0,
             MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 | D3D11_RESOURCE_MISC_SHARED.0) as u32,
         };
-        let init = D3D11_SUBRESOURCE_DATA {
-            pSysMem: rgba.as_ptr() as *const core::ffi::c_void,
-            SysMemPitch: w * 4,
+        let init = init.map(|(bytes, pitch)| D3D11_SUBRESOURCE_DATA {
+            pSysMem: bytes.as_ptr() as *const core::ffi::c_void,
+            SysMemPitch: pitch,
             SysMemSlicePitch: 0,
-        };
+        });
         let mut tex: Option<ID3D11Texture2D> = None;
-        device.CreateTexture2D(&desc, Some(&init), Some(&mut tex))?;
+        device.CreateTexture2D(&desc, init.as_ref().map(|i| i as *const _), Some(&mut tex))?;
         let texture = tex.unwrap();
         // Flush so the initial-data upload completes and is visible to the
         // importing (Vulkan) device before it reads the shared texture.
@@ -749,7 +828,7 @@ impl VulkanImportCtx {
         &self,
         wgpu_device: &wgpu::Device,
         eye: &D3d11SharedTexture,
-    ) -> wgpu::Texture {
+    ) -> crate::Result<wgpu::Texture> {
         import_d3d11_handle_to_wgpu(
             wgpu_device,
             self,
@@ -829,19 +908,17 @@ impl VulkanImportCtx {
         let _ = CloseHandle(owner);
         dup.map_err(|e| crate::Error::Ffmpeg(format!(
             "DuplicateHandle({handle_value:#x} from pid {owner_pid}) for the zero-copy pool: {e}")))?;
-        // The importer asserts on failure; validate what we can first so a
-        // wrong-adapter handle reports instead of panicking the decoder.
-        let handle_type = vk::ExternalMemoryHandleTypeFlags::D3D11_TEXTURE;
-        let mut hprops = vk::MemoryWin32HandlePropertiesKHR::default();
-        if let Err(e) = self.ext_mem_win32.get_memory_win32_handle_properties(handle_type, local.0 as _, &mut hprops) {
-            let _ = CloseHandle(local);
-            return Err(crate::Error::Ffmpeg(format!(
-                "the zero-copy pool's texture cannot be imported on this GPU ({e}) — is the helper on the same adapter?")));
-        }
-        let texture = import_d3d11_handle_to_wgpu(
+        let texture = match import_d3d11_handle_to_wgpu(
             wgpu_device, self, local, w, h,
             wgpu::TextureFormat::Rgba8Unorm, vk::Format::R8G8B8A8_UNORM,
-        );
+        ) {
+            Ok(texture) => texture,
+            Err(e) => {
+                let _ = CloseHandle(local);
+                return Err(crate::Error::Ffmpeg(format!(
+                    "the zero-copy pool's texture cannot be imported on this GPU ({e}) — is the helper on the same adapter?")));
+            }
+        };
         Ok(ImportedSharedTexture { texture, width: w, height: h, handle: local })
     }
 }
@@ -1046,6 +1123,10 @@ pub unsafe fn share_eye_from_frame(
 /// `R8G8B8A8_UNORM`). The wgpu texture does not own the memory (`External`);
 /// wgpu won't free it.
 ///
+/// A driver that refuses any step (a handle from another adapter, a format
+/// it does not share, no memory left) is an `Err`, with what was made up
+/// to there destroyed: the caller's frame fails, the process does not.
+///
 /// # Safety
 /// `handle` must be a valid shared NT handle for a texture of `w`×`h` in
 /// `vk_format` on the same physical device as `ctx`.
@@ -1057,7 +1138,11 @@ pub unsafe fn import_d3d11_handle_to_wgpu(
     h: u32,
     wgpu_format: wgpu::TextureFormat,
     vk_format: vk::Format,
-) -> wgpu::Texture {
+) -> crate::Result<wgpu::Texture> {
+    let refused = |what: &str, e: &dyn std::fmt::Display| crate::Error::Wgpu(format!("importing a D3D11 texture into Vulkan: {what}: {e}"));
+    let Some(hal_device) = wgpu_device.as_hal::<Vulkan>() else {
+        return Err(crate::Error::Wgpu("importing a D3D11 texture into Vulkan: the renderer is not on Vulkan".into()));
+    };
     let handle_type = vk::ExternalMemoryHandleTypeFlags::D3D11_TEXTURE;
 
     // 1. Create a VkImage flagged for external memory.
@@ -1078,21 +1163,26 @@ pub unsafe fn import_d3d11_handle_to_wgpu(
         )
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
         .initial_layout(vk::ImageLayout::UNDEFINED);
-    let image = ctx.device.create_image(&img_ci, None).expect("vk create_image");
+    let image = ctx.device.create_image(&img_ci, None).map_err(|e| refused("vkCreateImage", &e))?;
+    // From here on a refusal has an image to destroy.
+    let give_up = |what: &str, e: &dyn std::fmt::Display| {
+        ctx.device.destroy_image(image, None);
+        refused(what, e)
+    };
 
     // 2. Pick a memory type satisfying both the image and the imported handle.
     let mem_req = ctx.device.get_image_memory_requirements(image);
     let mut hprops = vk::MemoryWin32HandlePropertiesKHR::default();
-    ctx.ext_mem_win32
-        .get_memory_win32_handle_properties(handle_type, handle.0 as _, &mut hprops)
-        .expect("get_memory_win32_handle_properties");
+    if let Err(e) = ctx.ext_mem_win32.get_memory_win32_handle_properties(handle_type, handle.0 as _, &mut hprops) {
+        return Err(give_up("the driver does not take the handle", &e));
+    }
     let mem_props = ctx
         .instance
         .get_physical_device_memory_properties(ctx.physical_device);
     let bits = mem_req.memory_type_bits & hprops.memory_type_bits;
-    let mem_type_index = (0..mem_props.memory_type_count)
-        .find(|&i| (bits & (1 << i)) != 0)
-        .expect("no compatible memory type for imported handle");
+    let Some(mem_type_index) = (0..mem_props.memory_type_count).find(|&i| (bits & (1 << i)) != 0) else {
+        return Err(give_up("no memory type", &"none serves both the image and the handle"));
+    };
 
     // 3. Import the handle as dedicated device memory and bind it.
     let mut import = vk::ImportMemoryWin32HandleInfoKHR::default()
@@ -1104,8 +1194,14 @@ pub unsafe fn import_d3d11_handle_to_wgpu(
         .push_next(&mut dedicated)
         .allocation_size(mem_req.size)
         .memory_type_index(mem_type_index);
-    let memory = ctx.device.allocate_memory(&alloc, None).expect("import device memory");
-    ctx.device.bind_image_memory(image, memory, 0).expect("bind_image_memory");
+    let memory = match ctx.device.allocate_memory(&alloc, None) {
+        Ok(memory) => memory,
+        Err(e) => return Err(give_up("vkAllocateMemory", &e)),
+    };
+    if let Err(e) = ctx.device.bind_image_memory(image, memory, 0) {
+        ctx.device.free_memory(memory, None);
+        return Err(give_up("vkBindImageMemory", &e));
+    }
 
     // 4. Wrap the VkImage as a wgpu texture (external — wgpu won't free it).
     let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
@@ -1121,7 +1217,6 @@ pub unsafe fn import_d3d11_handle_to_wgpu(
         view_formats: vec![],
     };
     let hal_tex = {
-        let hal_device = wgpu_device.as_hal::<Vulkan>().expect("wgpu not on Vulkan");
         // `Dedicated(memory)` (not `External`): hand the imported VkDeviceMemory
         // to wgpu so it frees BOTH the VkImage and the VkDeviceMemory when the
         // texture drops (`destroy_texture` → `free_memory` + `destroy_image`).
@@ -1136,7 +1231,7 @@ pub unsafe fn import_d3d11_handle_to_wgpu(
             wgpu::hal::vulkan::TextureMemory::Dedicated(memory),
         )
     };
-    wgpu_device.create_texture_from_hal::<Vulkan>(
+    Ok(wgpu_device.create_texture_from_hal::<Vulkan>(
         hal_tex,
         &wgpu::TextureDescriptor {
             label: Some("d3d11-imported"),
@@ -1148,7 +1243,7 @@ pub unsafe fn import_d3d11_handle_to_wgpu(
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         },
-    )
+    ))
 }
 
 impl VulkanImportCtx {
@@ -1169,7 +1264,7 @@ impl VulkanImportCtx {
         &self,
         wgpu_device: &wgpu::Device,
         eye: &D3d11SharedTexture,
-    ) -> wgpu::Texture {
+    ) -> crate::Result<wgpu::Texture> {
         import_d3d11_handle_to_wgpu(
             wgpu_device,
             self,
@@ -1180,6 +1275,118 @@ impl VulkanImportCtx {
             vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
         )
     }
+}
+
+// ── What the GPU's video decoder takes ─────────────────────────────────
+//
+// A GPU's video decoder has a largest frame, and it differs by maker and
+// generation: a card that decodes a camera's 3840 x 3840 streams may not
+// take another mode's 4912 x 4912. FFmpeg asks the decoder when the first
+// frame arrives, and on a "no" goes on decoding in software INSIDE the
+// hardware context, without a word. The portable readers cope with that; the
+// zero-copy readers were promised GPU frames and have no path left (a frozen
+// preview, an export that fails at its first frame). So the same questions
+// are asked here, before a hardware decoder is attached: a "no" up front is
+// a clean software decode.
+
+/// The D3D11 decoder profile and surface format FFmpeg asks a device's video
+/// decoder for, for a stream of `codec` in `pix_fmt`, and what to call it.
+/// `None`: a stream this does not know how FFmpeg asks about; FFmpeg decides.
+fn decoder_profile(
+    codec: ffmpeg_next::ffi::AVCodecID,
+    pix_fmt: ffmpeg_next::ffi::AVPixelFormat,
+) -> Option<(windows::core::GUID, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, &'static str)> {
+    use ffmpeg_next::ffi::AVCodecID::*;
+    use ffmpeg_next::ffi::AVPixelFormat::*;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_DECODER_PROFILE_H264_VLD_NOFGT, D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_FORMAT_P010};
+    match (codec, pix_fmt) {
+        (AV_CODEC_ID_HEVC, AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUVJ420P) => Some((D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, DXGI_FORMAT_NV12, "HEVC")),
+        (AV_CODEC_ID_HEVC, AV_PIX_FMT_YUV420P10LE) => Some((D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10, DXGI_FORMAT_P010, "10-bit HEVC")),
+        (AV_CODEC_ID_H264, AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUVJ420P) => Some((D3D11_DECODER_PROFILE_H264_VLD_NOFGT, DXGI_FORMAT_NV12, "H.264")),
+        _ => None,
+    }
+}
+
+/// Whether `device`'s video decoder takes frames of `w` x `h` in `profile`
+/// written as `format`: the profile is among the device's, the format is
+/// one its decoder writes, and a decoder of that frame size can be made
+/// (it is released at once). `Err` says which of them was refused.
+///
+/// # Safety
+/// `device` must be a live D3D11 device.
+pub(crate) unsafe fn decoder_takes(
+    device: &ID3D11Device,
+    profile: windows::core::GUID,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    w: u32,
+    h: u32,
+) -> std::result::Result<(), String> {
+    use windows::Win32::Graphics::Direct3D11::{ID3D11VideoDevice, D3D11_VIDEO_DECODER_CONFIG, D3D11_VIDEO_DECODER_DESC};
+    let video: ID3D11VideoDevice = device.cast().map_err(|e| format!("the GPU has no video decoder ({e})"))?;
+    let profiles = video.GetVideoDecoderProfileCount();
+    if !(0..profiles).any(|i| video.GetVideoDecoderProfile(i).is_ok_and(|g| g == profile)) {
+        return Err("its video decoder does not decode this codec".into());
+    }
+    if !video.CheckVideoDecoderFormat(&profile, format).is_ok_and(|ok| ok.as_bool()) {
+        return Err("its video decoder does not write this codec's frames".into());
+    }
+    let desc = D3D11_VIDEO_DECODER_DESC { Guid: profile, SampleWidth: w, SampleHeight: h, OutputFormat: format };
+    let configs = video.GetVideoDecoderConfigCount(&desc).unwrap_or(0);
+    for i in 0..configs {
+        let mut config = D3D11_VIDEO_DECODER_CONFIG::default();
+        if video.GetVideoDecoderConfig(&desc, i, &mut config).is_ok() && video.CreateVideoDecoder(&desc, &config).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(format!("its video decoder does not take frames of {w} x {h}"))
+}
+
+/// [`decoder_takes`] for the stream `avctx` is about to decode on the D3D11
+/// device of `hw_device` (an FFmpeg `AV_HWDEVICE_TYPE_D3D11VA` device). A
+/// "no" is logged and kept as the reason hardware decode was declined (the
+/// export bar shows it). `VR180_FORCE_HW_DECODE` skips the question, as it
+/// skips the memory one.
+///
+/// # Safety
+/// `hw_device` must be a live D3D11VA device reference and `avctx` a codec
+/// context filled from its stream's parameters.
+pub(crate) unsafe fn decoder_takes_stream(
+    hw_device: *mut ffmpeg_next::ffi::AVBufferRef,
+    avctx: *const ffmpeg_next::ffi::AVCodecContext,
+) -> std::result::Result<(), String> {
+    use ffmpeg_next::ffi::AVHWDeviceContext;
+    if std::env::var_os("VR180_FORCE_HW_DECODE").is_some() || hw_device.is_null() || avctx.is_null() {
+        return Ok(());
+    }
+    let (w, h) = ((*avctx).width.max(0) as u32, (*avctx).height.max(0) as u32);
+    let Some((profile, format, name)) = decoder_profile((*avctx).codec_id, (*avctx).pix_fmt) else { return Ok(()) };
+    if w == 0 || h == 0 {
+        return Ok(());
+    }
+    let ctx = (*hw_device).data as *const AVHWDeviceContext;
+    if ctx.is_null() || (*ctx).hwctx.is_null() {
+        return Ok(());
+    }
+    // (FFmpeg's `AVD3D11VADeviceContext` starts with the `ID3D11Device*`.)
+    let raw = *((*ctx).hwctx as *const *mut core::ffi::c_void);
+    let Some(device) = ID3D11Device::from_raw_borrowed(&raw) else { return Ok(()) };
+    // `VR180_HW_DECODE_MAX_SIDE=<pixels>`: a diagnostic, to take on a GPU
+    // whose decoder takes large frames the paths of one whose decoder stops
+    // at that side.
+    let pretend = std::env::var("VR180_HW_DECODE_MAX_SIDE").ok().and_then(|v| v.parse::<u32>().ok());
+    let answer = match pretend {
+        Some(side) if w.max(h) > side => Err(format!("its video decoder does not take frames of {w} x {h}")),
+        _ => decoder_takes(device, profile, format, w, h),
+    };
+    answer.map_err(|why| {
+        let said = format!("this GPU's video decoder does not take {name} at {w} × {h}");
+        tracing::warn!("hw decode: {said} ({why}): software decode");
+        set_decline(Some(said.clone()));
+        said
+    })
 }
 
 // ── VRAM budget for the hardware-decode fast paths ─────────────────────
@@ -1307,5 +1514,67 @@ fn hw_decode_fits_inner(streams: &[(u32, u32)]) -> bool {
             set_decline(None);
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod decoder_question_tests {
+    use super::*;
+
+    /// Every hardware adapter of this machine with a D3D11 device on it.
+    fn devices() -> Vec<(String, ID3D11Device)> {
+        let mut out = Vec::new();
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory4>() else { return out };
+            let mut index = 0;
+            while let Ok(adapter) = factory.EnumAdapters(index) {
+                index += 1;
+                let Ok(desc) = adapter.GetDesc() else { continue };
+                let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+                let name = String::from_utf16_lossy(&desc.Description[..end]);
+                let mut device: Option<ID3D11Device> = None;
+                let made = D3D11CreateDevice(
+                    &adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None, D3D11_SDK_VERSION, Some(&mut device), None, None,
+                );
+                if let (Ok(()), Some(device)) = (made, device) {
+                    out.push((name, device));
+                }
+            }
+        }
+        out
+    }
+
+    /// The question FFmpeg asks at the first frame, asked of this machine's
+    /// own GPUs: a decoder that takes a camera's 10-bit HEVC at a common
+    /// size refuses a frame no decoder takes, and says the size.
+    #[test]
+    fn a_gpu_decoder_takes_a_frame_it_decodes_and_refuses_one_it_cannot() {
+        use ffmpeg_next::ffi::{AVCodecID, AVPixelFormat};
+        let (profile, format, name) = decoder_profile(AVCodecID::AV_CODEC_ID_HEVC, AVPixelFormat::AV_PIX_FMT_YUV420P10LE).unwrap();
+        assert_eq!(name, "10-bit HEVC");
+        // What the question is not asked about is left to FFmpeg.
+        assert!(decoder_profile(AVCodecID::AV_CODEC_ID_HEVC, AVPixelFormat::AV_PIX_FMT_YUV422P10LE).is_none());
+        assert!(decoder_profile(AVCodecID::AV_CODEC_ID_AV1, AVPixelFormat::AV_PIX_FMT_YUV420P).is_none());
+        assert!(decoder_profile(AVCodecID::AV_CODEC_ID_H264, AVPixelFormat::AV_PIX_FMT_YUV420P).is_some());
+
+        let mut asked = 0;
+        for (adapter, device) in devices() {
+            let small = unsafe { decoder_takes(&device, profile, format, 1920, 1080) };
+            if small.is_err() {
+                println!("{adapter}: no 10-bit HEVC decoder ({})", small.unwrap_err());
+                continue;
+            }
+            asked += 1;
+            let huge = unsafe { decoder_takes(&device, profile, format, 65536, 65536) };
+            assert_eq!(huge.unwrap_err(), "its video decoder does not take frames of 65536 x 65536", "{adapter}");
+            // The largest square this decoder takes, for the record.
+            let largest = [3840u32, 4096, 4912, 5760, 6144, 7680, 8192, 16384]
+                .into_iter()
+                .filter(|&side| unsafe { decoder_takes(&device, profile, format, side, side) }.is_ok())
+                .max();
+            println!("{adapter}: 10-bit HEVC decoded up to {largest:?} square");
+        }
+        println!("{asked} adapter(s) with a 10-bit HEVC decoder");
     }
 }

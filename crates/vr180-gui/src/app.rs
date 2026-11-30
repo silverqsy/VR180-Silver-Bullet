@@ -526,6 +526,8 @@ impl App {
             std::sync::Arc::new(wgpu_state.queue.clone()),
         ).expect("pipeline device init from shared wgpu device");
         let pipeline = Arc::new(pipeline);
+        // The Format window names the hardware encoder of this GPU.
+        export_options::set_hardware_h265(pipeline.vendor());
         tracing::info!(
             backend = ?pipeline.adapter.get_info().backend,
             name = %pipeline.adapter.get_info().name,

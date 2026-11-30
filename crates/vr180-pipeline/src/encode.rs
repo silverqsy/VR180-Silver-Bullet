@@ -38,7 +38,15 @@ pub enum EncoderBackend {
     /// NVIDIA GPU. Many times faster than libx265 at large resolutions
     /// (the VR180 SBS export is otherwise CPU-encode-bound). Falls back to
     /// libx265 at the call site if the encoder can't be opened.
+    ///
+    /// It is also what "the hardware H.265 encoder" is called in an export
+    /// configuration before the machine is known: an export settles it to
+    /// the encoder of the machine's own GPU ([`Self::hardware_h265`]).
     HevcNvenc,
+    /// `hevc_amf`, the hardware encoder of an AMD GPU (Windows).
+    HevcAmf,
+    /// `hevc_qsv`, the hardware encoder of an Intel GPU (Quick Sync).
+    HevcQsv,
     /// `hevc_videotoolbox` Apple hardware encoder. macOS only.
     VideoToolbox,
     /// `prores_videotoolbox` Apple hardware encoder. macOS only.
@@ -53,6 +61,8 @@ impl EncoderBackend {
         match self {
             EncoderBackend::Libx265             => "libx265",
             EncoderBackend::HevcNvenc           => "hevc_nvenc",
+            EncoderBackend::HevcAmf             => "hevc_amf",
+            EncoderBackend::HevcQsv             => "hevc_qsv",
             EncoderBackend::VideoToolbox        => "hevc_videotoolbox",
             EncoderBackend::ProResVideoToolbox  => "prores_videotoolbox",
             EncoderBackend::ProResKs            => "prores_ks",
@@ -61,6 +71,53 @@ impl EncoderBackend {
 
     pub fn is_prores(self) -> bool {
         matches!(self, EncoderBackend::ProResVideoToolbox | EncoderBackend::ProResKs)
+    }
+
+    /// One of the hardware H.265 encoders of a PC's GPU (not Apple's).
+    pub fn is_hw_h265(self) -> bool {
+        matches!(self, EncoderBackend::HevcNvenc | EncoderBackend::HevcAmf | EncoderBackend::HevcQsv)
+    }
+
+    /// The hardware H.265 encoder of a GPU by `vendor`. A maker with none
+    /// known here gets NVIDIA's name, which does not open there, and the
+    /// export goes down [`Self::h265_ladder`] from it.
+    pub fn hardware_h265(vendor: crate::gpu::GpuVendor) -> Self {
+        match vendor {
+            crate::gpu::GpuVendor::Amd => EncoderBackend::HevcAmf,
+            crate::gpu::GpuVendor::Intel => EncoderBackend::HevcQsv,
+            _ => EncoderBackend::HevcNvenc,
+        }
+    }
+
+    /// The encoders an H.265 export tries when it asked for `self`, in
+    /// order: a hardware encoder first, then the other makers' (a PC can
+    /// have two GPUs: one whose encoder refuses a frame size may sit beside
+    /// one whose encoder takes it), then the software one. Anything else is
+    /// tried alone.
+    pub fn h265_ladder(self) -> Vec<Self> {
+        if !self.is_hw_h265() {
+            return vec![self];
+        }
+        let mut ladder = vec![self];
+        for other in [EncoderBackend::HevcNvenc, EncoderBackend::HevcAmf, EncoderBackend::HevcQsv] {
+            if other != self {
+                ladder.push(other);
+            }
+        }
+        ladder.push(EncoderBackend::Libx265);
+        ladder
+    }
+
+    /// What a user is told the encoder is.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            EncoderBackend::Libx265 => "libx265",
+            EncoderBackend::HevcNvenc => "NVENC",
+            EncoderBackend::HevcAmf => "AMF",
+            EncoderBackend::HevcQsv => "Quick Sync",
+            EncoderBackend::VideoToolbox | EncoderBackend::ProResVideoToolbox => "VideoToolbox",
+            EncoderBackend::ProResKs => "ProRes",
+        }
     }
 }
 
@@ -499,6 +556,9 @@ impl H265Encoder {
             // semi-planar, the formats the HW encoder wants.
             (10, EncoderBackend::HevcNvenc)           => ffmpeg::format::Pixel::P010LE,
             (8,  EncoderBackend::HevcNvenc)           => ffmpeg::format::Pixel::NV12,
+            // AMD's and Intel's take the same two.
+            (10, EncoderBackend::HevcAmf | EncoderBackend::HevcQsv) => ffmpeg::format::Pixel::P010LE,
+            (8,  EncoderBackend::HevcAmf | EncoderBackend::HevcQsv) => ffmpeg::format::Pixel::NV12,
             (10, EncoderBackend::Libx265)             => ffmpeg::format::Pixel::YUV420P10LE,
             // ffmpeg 8's prores_videotoolbox REJECTS yuv422p10le at open
             // (supported: yuv420p, nv12, ayuv64le, uyvy422, p010le, nv16).
@@ -585,6 +645,28 @@ impl H265Encoder {
                     set_opt(raw, "tune",    "hq")?;
                     set_opt(raw, "rc",      "vbr")?;
                     set_opt(raw, "profile", prof)?;
+                    (*raw).rc_max_rate = ((bitrate_kbps as i64) * 1000 * 3) / 2;
+                }
+                EncoderBackend::HevcAmf => {
+                    // AMD hardware HEVC: variable bit rate about the configured
+                    // rate with the same headroom as NVENC's, the encoder's
+                    // quality preset. An option a driver's build does not
+                    // know is passed over (`try_opt`): the encoder is worth
+                    // more than the option.
+                    let prof = if bit_depth == 10 { "main10" } else { "main" };
+                    try_opt(raw, "usage",   "transcoding");
+                    try_opt(raw, "quality", "quality");
+                    try_opt(raw, "rc",      "vbr_peak");
+                    try_opt(raw, "profile", prof);
+                    try_opt(raw, "bitdepth", if bit_depth == 10 { "10" } else { "8" });
+                    (*raw).rc_max_rate = ((bitrate_kbps as i64) * 1000 * 3) / 2;
+                }
+                EncoderBackend::HevcQsv => {
+                    // Intel hardware HEVC (Quick Sync): a bit rate with a
+                    // maximum above it is its variable-rate mode.
+                    let prof = if bit_depth == 10 { "main10" } else { "main" };
+                    try_opt(raw, "profile", prof);
+                    try_opt(raw, "preset",  "medium");
                     (*raw).rc_max_rate = ((bitrate_kbps as i64) * 1000 * 3) / 2;
                 }
                 EncoderBackend::ProResVideoToolbox | EncoderBackend::ProResKs => {
@@ -2067,6 +2149,17 @@ unsafe fn set_opt(
         )));
     }
     Ok(())
+}
+
+/// [`set_opt`] for an option the encoder is opened without when its build
+/// does not have it: a warning, and the encoder's own default stands.
+///
+/// # Safety
+/// As [`set_opt`].
+unsafe fn try_opt(ctx: *mut ffmpeg::ffi::AVCodecContext, name: &str, value: &str) {
+    if let Err(e) = set_opt(ctx, name, value) {
+        tracing::warn!("encoder option passed over: {e}");
+    }
 }
 
 /// Approximate an f32 fps as a rational (num/den).

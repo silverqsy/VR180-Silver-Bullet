@@ -49,7 +49,7 @@ fn main() -> anyhow::Result<()> {
                     // Decoder initialization verified this exact LUID; the
                     // iterator fenced D3D11 writes. Keep the pair alive until
                     // Vulkan readback completes.
-                    let tex = unsafe { ctx.import_rgba16(&pipeline.device, eye) };
+                    let tex = unsafe { ctx.import_rgba16(&pipeline.device, eye) }.expect("import");
                     let bytes = pipeline.read_texture_rgba64(&tex, eye.width, eye.height)?;
                     anyhow::ensure!(bytes.len() == (eye.width * eye.height * 8) as usize);
                     let rgb: Vec<u16> = bytes.chunks_exact(8).flat_map(|p| {

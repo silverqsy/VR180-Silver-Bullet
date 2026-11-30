@@ -18,6 +18,9 @@ pub(super) enum ExportCodec { H265, ProRes, Spatial }
 /// 13120 × 6560): NVENC refuses a frame above 8192 a side, so H.265 lands on
 /// libx265 (~0.5 fps there); ProRes keeps its GPU encoder (`prores_ks_vulkan`,
 /// ~3.7 fps), so there is nothing to warn about.
+///
+/// A PC whose hardware encoder is not NVIDIA's (AMD's, Intel's): where it
+/// stops is not known here, so the note says what happens if it refuses.
 pub(super) fn oversize_export_hint(codec: ExportCodec, w: u32, h: u32) -> Option<&'static str> {
     const LEVEL: &str = "Above 8192 × 4096 the file exceeds HEVC Level 6.2 — it encodes in hardware, but most players cannot decode it.";
     if w <= 8192 && h <= 4096 {
@@ -31,9 +34,27 @@ pub(super) fn oversize_export_hint(codec: ExportCodec, w: u32, h: u32) -> Option
     }
     match codec {
         ExportCodec::ProRes => None,
+        ExportCodec::H265 | ExportCodec::Spatial if (w > 8192 || h > 8192) && hardware_h265() != vr180_pipeline::encode::EncoderBackend::HevcNvenc => Some(OVERSIZE_OTHER_ENCODER_NOTE),
         ExportCodec::H265 | ExportCodec::Spatial if w > 8192 || h > 8192 => Some("Above 8192 pixels a side the NVIDIA hardware encoder (NVENC) refuses the frame — the software encoder (libx265) takes over, many times slower. The file also exceeds HEVC Level 6.2: most players cannot decode it."),
         ExportCodec::H265 | ExportCodec::Spatial => Some(LEVEL),
     }
+}
+
+/// [`oversize_export_hint`] on a PC whose hardware encoder is not NVIDIA's.
+pub(super) const OVERSIZE_OTHER_ENCODER_NOTE: &str = "Above 8192 pixels a side this GPU's hardware encoder may refuse the frame — the software encoder (libx265) then takes over, many times slower. The file also exceeds HEVC Level 6.2: most players cannot decode it.";
+
+/// The hardware H.265 encoder of the GPU the app runs on: what the Format
+/// window names it by, and what an export opens for "Hardware"
+/// (`EncoderBackend::hardware_h265`). Set once at launch
+/// ([`set_hardware_h265`]); NVIDIA's until then, as in a test.
+static HARDWARE_H265: std::sync::OnceLock<vr180_pipeline::encode::EncoderBackend> = std::sync::OnceLock::new();
+
+pub(crate) fn set_hardware_h265(vendor: vr180_pipeline::gpu::GpuVendor) {
+    let _ = HARDWARE_H265.set(vr180_pipeline::encode::EncoderBackend::hardware_h265(vendor));
+}
+
+pub(super) fn hardware_h265() -> vr180_pipeline::encode::EncoderBackend {
+    HARDWARE_H265.get().copied().unwrap_or(vr180_pipeline::encode::EncoderBackend::HevcNvenc)
 }
 
 /// Whether a clip with these settings can be exported as spatial video:
@@ -159,9 +180,15 @@ pub(super) fn lens_frame_reduced_dims(eye_w: u32, eye_h: u32) -> Option<(u32, u3
 /// The largest frame side the platform's hardware H.265 encoder takes, where
 /// an export can meet that limit: NVENC stops at 8192 (Windows; measured on
 /// an RTX 4090, see [`oversize_export_hint`]). VideoToolbox on a Mac takes
-/// every frame the app writes.
+/// every frame the app writes. Another maker's encoder (AMD's, Intel's): its
+/// limit is not known here, so nothing is held to one; a frame it refuses is
+/// written by the next encoder down, and the export bar says so.
 pub(super) fn hw_h265_side_limit() -> Option<u32> {
-    if cfg!(target_os = "macos") { None } else { Some(8192) }
+    if cfg!(target_os = "macos") || hardware_h265() != vr180_pipeline::encode::EncoderBackend::HevcNvenc {
+        None
+    } else {
+        Some(8192)
+    }
 }
 
 /// What the 8K choice of a STABILIZED lens frame is held to where the
@@ -1077,11 +1104,17 @@ impl App {
                     ui.add_space(4.0);
                     ui.label(RichText::new(tr("Encoder")).strong());
                     ui.horizontal(|ui| {
-                        ui.selectable_value(&mut opts.h265_hardware, true,  tr("Hardware (NVENC)"));
+                        // The encoder of the GPU the app runs on.
+                        let hardware = hardware_h265();
+                        ui.selectable_value(&mut opts.h265_hardware, true, format!("{} ({})", tr("Hardware"), hardware.display_name()));
                         ui.selectable_value(&mut opts.h265_hardware, false, tr("Software (libx265)"));
                     });
                     ui.label(RichText::new(if opts.h265_hardware {
-                        "GPU HEVC — fast (NVIDIA); auto-falls back to libx265 if unavailable."
+                        match hardware_h265() {
+                            vr180_pipeline::encode::EncoderBackend::HevcAmf => "GPU HEVC — fast (AMD); falls back to libx265 if the encoder does not take the frame.",
+                            vr180_pipeline::encode::EncoderBackend::HevcQsv => "GPU HEVC — fast (Intel Quick Sync); falls back to libx265 if the encoder does not take the frame.",
+                            _ => "GPU HEVC — fast (NVIDIA); auto-falls back to libx265 if unavailable.",
+                        }
                     } else {
                         "CPU HEVC — slow at VR180 resolutions, max software quality."
                     }).weak().size(11.0));

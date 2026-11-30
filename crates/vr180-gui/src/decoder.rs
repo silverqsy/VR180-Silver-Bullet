@@ -3293,12 +3293,12 @@ fn run_fisheye_zerocopy(
                     // bridge the zero-copy export arm uses).
                     let (l_tex, r_tex, full_tex) = match &sp {
                         ZcFisheyeFrame::Pair(p) => (
-                            unsafe { ctx.import_rgba16(&pipeline.device, &p.left) },
-                            unsafe { ctx.import_rgba16(&pipeline.device, &p.right) },
+                            unsafe { ctx.import_rgba16(&pipeline.device, &p.left) }?,
+                            unsafe { ctx.import_rgba16(&pipeline.device, &p.right) }?,
                             None,
                         ),
                         ZcFisheyeFrame::Sbs(f) => {
-                            let full = unsafe { ctx.import_rgba16(&pipeline.device, &f.tex) };
+                            let full = unsafe { ctx.import_rgba16(&pipeline.device, &f.tex) }?;
                             let (l, r) = pipeline
                                 .split_pair_texture_16(&full, f.eye_w, f.eye_h, 3, f.layout)?;
                             (l, r, Some(full))
@@ -4843,8 +4843,8 @@ fn run_eac_zerocopy(
         let absolute_frame_idx = ((time_offset / dt).round() as u32) + frame_idx;
 
         // GPU EAC cross assembly from the two zero-copy stream textures.
-        let s0 = unsafe { ctx.import_rgba16(&pipeline.device, &pair.s0) };
-        let s4 = unsafe { ctx.import_rgba16(&pipeline.device, &pair.s4) };
+        let s0 = unsafe { ctx.import_rgba16(&pipeline.device, &pair.s0) }?;
+        let s4 = unsafe { ctx.import_rgba16(&pipeline.device, &pair.s4) }?;
         let cross_a = pipeline.rgba8_to_eac_cross(&s0, &s4, Lens::A, dims)?;
         let cross_b = pipeline.rgba8_to_eac_cross(&s0, &s4, Lens::B, dims)?;
 

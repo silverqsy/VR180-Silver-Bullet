@@ -8161,6 +8161,60 @@ pub fn clear_gpu_error() {
     *LAST_GPU_ERROR.lock().unwrap() = None;
 }
 
+// ── The GPU's maker ────────────────────────────────────────────────────
+
+/// Who made the GPU a device runs on. It decides which hardware video
+/// encoder a machine has, and whether the CUDA library is worth asking for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuVendor {
+    Nvidia,
+    Amd,
+    Intel,
+    Apple,
+    Other,
+}
+
+impl GpuVendor {
+    /// From an adapter's PCI vendor number (what Vulkan and Direct3D report).
+    pub fn of_pci(vendor: u32) -> Self {
+        match vendor {
+            0x10DE => Self::Nvidia,
+            0x1002 | 0x1022 => Self::Amd,
+            0x8086 => Self::Intel,
+            0x106B => Self::Apple,
+            _ => Self::Other,
+        }
+    }
+
+    fn named(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "nvidia" => Some(Self::Nvidia),
+            "amd" => Some(Self::Amd),
+            "intel" => Some(Self::Intel),
+            "apple" => Some(Self::Apple),
+            "other" => Some(Self::Other),
+            _ => None,
+        }
+    }
+
+    /// The maker of the GPU `adapter` is. `VR180_GPU_VENDOR` (`nvidia`,
+    /// `amd`, `intel`, `other`) stands in for it: a diagnostic, to take on
+    /// one machine the decisions another machine's GPU would get.
+    pub fn of_adapter(adapter: &wgpu::Adapter) -> Self {
+        if let Some(named) = std::env::var("VR180_GPU_VENDOR").ok().as_deref().and_then(Self::named) {
+            return named;
+        }
+        Self::of_pci(adapter.get_info().vendor)
+    }
+}
+
+impl Device {
+    /// The maker of the GPU this device runs on ([`GpuVendor::of_adapter`]).
+    pub fn vendor(&self) -> GpuVendor {
+        GpuVendor::of_adapter(&self.adapter)
+    }
+}
+
 #[cfg(test)]
 mod lens_frame_kernel_tests {
     use super::*;

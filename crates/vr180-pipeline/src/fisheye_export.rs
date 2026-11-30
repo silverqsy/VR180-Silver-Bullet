@@ -586,12 +586,14 @@ fn open_spatial_encoder(
     }
 }
 
-/// Open the H.265 encoder, transparently falling back from the NVIDIA
-/// hardware encoder (`hevc_nvenc`) to `libx265` (CPU) if it can't be
-/// created — e.g. no NVIDIA GPU, a driver mismatch, or the codec missing
-/// from the FFmpeg build. The hardware path is the default on Windows
-/// because libx265 is the export bottleneck at VR180 resolutions, but it
-/// must degrade gracefully rather than fail the export outright.
+/// Open the encoder an export asked for. A hardware H.265 encoder that
+/// cannot be created (no such GPU in the machine, a frame size it refuses, a
+/// driver that does not match, the codec missing from the FFmpeg build)
+/// gives way to the next of [`EncoderBackend::h265_ladder`]: the other
+/// makers' hardware encoders, then `libx265` on the CPU. The hardware path
+/// is the default on Windows because libx265 is the export bottleneck at
+/// VR180 resolutions, but it must degrade gracefully rather than fail the
+/// export outright. Any other encoder is opened or the export fails.
 #[allow(clippy::too_many_arguments)]
 fn open_h265_encoder(
     video_tmp: &std::path::Path,
@@ -602,31 +604,225 @@ fn open_h265_encoder(
     bit_depth: u8,
     prores_profile: i32,
 ) -> Result<H265Encoder> {
-    match H265Encoder::create_with_bit_depth(
-        video_tmp, sbs_w, sbs_h, fps, bitrate_kbps, backend, bit_depth, prores_profile,
-    ) {
-        Ok(enc) => Ok(enc),
-        Err(e) if backend == EncoderBackend::HevcNvenc => {
-            tracing::warn!(
-                "fisheye_export: hevc_nvenc unavailable ({e}); falling back to libx265 (CPU)"
-            );
-            // Users shouldn't need the log to know why the export is slow:
-            // say so in the export bar. On a machine that has the encoder the
-            // usual cause is the frame size — NVENC's HEVC encoder stops at
-            // 8192 pixels a side (a 13120 × 6560 Crop-clip canvas, a 12K BRAW
-            // at its native size).
-            append_export_path_note(if sbs_w > 8192 || sbs_h > 8192 {
-                "frame larger than the NVIDIA encoder takes (8192 px) — CPU H.265 encode"
-            } else {
-                "NVENC unavailable — CPU H.265 encode"
-            });
-            H265Encoder::create_with_bit_depth(
-                video_tmp, sbs_w, sbs_h, fps, bitrate_kbps,
-                EncoderBackend::Libx265, bit_depth, prores_profile,
-            )
+    let ladder = backend.h265_ladder();
+    for (rung, &encoder) in ladder.iter().enumerate() {
+        match H265Encoder::create_with_bit_depth(
+            video_tmp, sbs_w, sbs_h, fps, bitrate_kbps, encoder, bit_depth, prores_profile,
+        ) {
+            Ok(opened) => {
+                // Users shouldn't need the log to know why the export is
+                // slow, or which encoder wrote the file: say so in the
+                // export bar.
+                if let Some(note) = stepped_down_note(backend, encoder, sbs_w, sbs_h) {
+                    append_export_path_note(&note);
+                }
+                return Ok(opened);
+            }
+            Err(e) if rung + 1 < ladder.len() => tracing::warn!(
+                "fisheye_export: {} could not be opened ({e}); trying {}",
+                encoder.codec_name(), ladder[rung + 1].codec_name()
+            ),
+            Err(e) => return Err(e),
         }
-        Err(e) => Err(e),
     }
+    unreachable!("an encoder's ladder has the encoder itself on it")
+}
+
+/// What the export bar says when the encoder that opened (`used`) is not the
+/// one the export asked for; `None` when it is.
+fn stepped_down_note(asked: EncoderBackend, used: EncoderBackend, sbs_w: u32, sbs_h: u32) -> Option<String> {
+    if used == asked {
+        return None;
+    }
+    Some(match (asked, used) {
+        // On a machine that has NVENC the usual cause is the frame size: its
+        // HEVC encoder stops at 8192 pixels a side (a 13120 × 6560 Crop-clip
+        // canvas, a 12K BRAW at its native size).
+        (EncoderBackend::HevcNvenc, EncoderBackend::Libx265) if sbs_w > 8192 || sbs_h > 8192 =>
+            "frame larger than the NVIDIA encoder takes (8192 px) — CPU H.265 encode".to_owned(),
+        (EncoderBackend::HevcNvenc, EncoderBackend::Libx265) => "NVENC unavailable — CPU H.265 encode".to_owned(),
+        (_, EncoderBackend::Libx265) => format!(
+            "the {} hardware encoder did not open for this frame — CPU H.265 encode", asked.display_name()),
+        _ => format!(
+            "the {} hardware encoder did not open for this frame — {} H.265 encode",
+            asked.display_name(), used.display_name()),
+    })
+}
+
+/// The hardware H.265 encoder an export asked for, settled to the one of
+/// the machine's own GPU ([`EncoderBackend::hardware_h265`]). An export
+/// configuration is made before the machine is known and names NVIDIA's.
+fn settle_hardware_encoder(cfg: &mut FisheyeExportConfig, pipeline: &Device) {
+    if cfg.encoder == EncoderBackend::HevcNvenc {
+        cfg.encoder = EncoderBackend::hardware_h265(pipeline.vendor());
+        if cfg.encoder != EncoderBackend::HevcNvenc {
+            tracing::info!("export: the hardware H.265 encoder of this GPU is {}", cfg.encoder.codec_name());
+        }
+    }
+}
+
+/// What this machine offers an export's fast arms (Windows). Read once at
+/// the head of an export, so that which arm an export takes is one decision
+/// ([`fisheye_arms`], [`eac_arms`]) and not a run of tests along the way.
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Machine {
+    /// wgpu runs on Vulkan: the import of a decoded D3D11 texture needs it.
+    vulkan: bool,
+    /// The device has the P010 texture format.
+    p010: bool,
+    /// The GPU is NVIDIA's and its CUDA library can be used: the arms that
+    /// hand a frame to NVENC inside the card's memory. A machine without it
+    /// (an AMD or an Intel GPU alone) must not reach them: the library's
+    /// bindings panic when the library is not there.
+    cuda: bool,
+    /// `VR180_NO_GPU_RESIDENT`: those arms are switched off.
+    no_gpu_resident: bool,
+    /// `VR180_EXPORT_FORCE_CPU`: every fast arm is.
+    force_cpu: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl Machine {
+    fn of(pipeline: &Device) -> Self {
+        let cuda = pipeline.vendor() == crate::gpu::GpuVendor::Nvidia
+            && match crate::nvenc_cuda::available() {
+                Ok(()) => true,
+                Err(why) => {
+                    tracing::info!("export: no CUDA on this machine ({why}): frames are read back for the encoder");
+                    false
+                }
+            };
+        Self {
+            vulkan: crate::interop_windows::is_vulkan_backend(&pipeline.device),
+            p010: pipeline.device.features().contains(wgpu::Features::TEXTURE_FORMAT_P010),
+            cuda,
+            no_gpu_resident: std::env::var_os("VR180_NO_GPU_RESIDENT").is_some(),
+            force_cpu: std::env::var_os("VR180_EXPORT_FORCE_CPU").is_some(),
+        }
+    }
+}
+
+/// What of an export decides its arm.
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ArmAsk {
+    kind: SourceKind,
+    /// Files the recording is made of.
+    segments: usize,
+    /// One eye alone ([`single_eye_source`]).
+    mono: bool,
+    encoder: EncoderBackend,
+    bit_depth: u8,
+    /// The noise filter is on (it takes frames in memory).
+    denoise: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl ArmAsk {
+    fn of(cfg: &FisheyeExportConfig, mono: bool) -> Self {
+        Self {
+            kind: cfg.source_kind,
+            segments: cfg.segments.len(),
+            mono,
+            encoder: cfg.encoder,
+            bit_depth: cfg.bit_depth,
+            denoise: cfg.denoise_strength > 0.0,
+        }
+    }
+}
+
+/// The arms a fisheye export tries on this machine, fastest first; what
+/// none of them takes is the portable loop's.
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FisheyeArms {
+    /// Decode, projection and NVENC inside the card's memory (CUDA).
+    gpu_resident: bool,
+    /// The decoded D3D11 frame imported into wgpu, the composed frame read
+    /// back for the encoder.
+    zero_copy: bool,
+    /// Why the portable loop, where neither is tried and that is worth
+    /// saying in the export bar (not for a raw take, whose only loop it is,
+    /// nor when a switch asked for it).
+    portable_note: Option<&'static str>,
+}
+
+#[cfg(target_os = "windows")]
+fn fisheye_arms(ask: ArmAsk, m: Machine) -> FisheyeArms {
+    let gpu = !m.force_cpu && !ask.mono && m.vulkan && m.p010 && !ask.denoise;
+    let gpu_resident = gpu
+        && !m.no_gpu_resident
+        && m.cuda
+        && ask.kind.is_dual_stream()
+        && ask.encoder == EncoderBackend::HevcNvenc
+        && ask.bit_depth == 10;
+    // A generic side-by-side (or stacked) file rides the zero-copy arm too:
+    // one stream, the halves split on the GPU. Single-segment only (such
+    // files do not chain).
+    let single = ask.kind.is_single_stream_pair();
+    let src_ok = ask.kind.is_dual_stream() || (single && ask.segments <= 1);
+    let encoder_ok = ask.encoder.is_hw_h265() || matches!(ask.encoder, EncoderBackend::Libx265 | EncoderBackend::ProResKs);
+    let zero_copy = gpu && src_ok && encoder_ok && matches!(ask.bit_depth, 8 | 10);
+    let portable_note = if zero_copy || ask.kind.is_raw_video() || m.force_cpu {
+        None
+    } else if ask.mono {
+        Some("a single-eye source has no GPU fast path yet")
+    } else if !ask.kind.is_dual_stream() && !single {
+        Some("no GPU fast path for this source type")
+    } else if single && ask.segments > 1 {
+        Some("multi-segment single-stream (SBS / stacked) source has no GPU fast path")
+    } else if !m.vulkan {
+        Some("DX12 backend (Vulkan unavailable)")
+    } else if !m.p010 {
+        Some("GPU lacks P010 support")
+    } else if ask.denoise {
+        Some("noise reduction is CPU-only")
+    } else {
+        Some("encoder/bit-depth not GPU-path capable")
+    };
+    FisheyeArms { gpu_resident, zero_copy, portable_note }
+}
+
+/// The arm a `.360` export tries on this machine ahead of the portable loop.
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EacArms {
+    /// Decode, assembly and projection on the GPU.
+    gpu: bool,
+    /// The composed frame goes to NVENC inside the card's memory (CUDA);
+    /// otherwise it is read back for the encoder.
+    cuda_tail: bool,
+    /// Why the portable loop, where the GPU arm is not tried and no switch
+    /// asked for that.
+    portable_note: Option<&'static str>,
+}
+
+#[cfg(target_os = "windows")]
+fn eac_arms(ask: ArmAsk, m: Machine) -> EacArms {
+    // NVENC takes the arm's 10-bit frame alone (as it did when the CUDA
+    // handoff was its only tail); the other hardware encoders, the software
+    // one and ProRes are fed by a readback at either depth.
+    let encoder_ok = match ask.encoder {
+        EncoderBackend::HevcNvenc => ask.bit_depth == 10,
+        EncoderBackend::HevcAmf | EncoderBackend::HevcQsv | EncoderBackend::Libx265 => matches!(ask.bit_depth, 8 | 10),
+        EncoderBackend::ProResKs => true,
+        _ => false,
+    };
+    let switched_off = m.no_gpu_resident || m.force_cpu;
+    let gpu = !switched_off && encoder_ok && m.vulkan && m.p010 && !ask.denoise;
+    let portable_note = if gpu || switched_off {
+        None
+    } else if !m.vulkan {
+        Some("DX12 backend (Vulkan unavailable)")
+    } else if !m.p010 {
+        Some("GPU lacks P010 support")
+    } else if !encoder_ok {
+        Some("encoder/bit-depth not GPU-path capable")
+    } else {
+        Some("noise reduction is CPU-only")
+    };
+    EacArms { gpu, cuda_tail: gpu && ask.encoder == EncoderBackend::HevcNvenc && m.cuda, portable_note }
 }
 
 /// Inject VR180 metadata atoms into `final_out` in place.
@@ -1488,6 +1684,7 @@ pub fn export_fisheye(
     cancel: Arc<AtomicBool>,
 ) -> Result<()> {
     set_export_path_note(None); // fresh export — no slow-path note yet
+    settle_hardware_encoder(&mut cfg, &pipeline);
     // A raw take's enhanced frames: used, and the output sized for them,
     // only where this stretch has some. A larger size that was asked for
     // and is not written is said in the export bar.
@@ -1891,26 +2088,18 @@ fn export_fisheye_inner(
     // ANY failure (setup or mid-stream) falls through to the readback path, so
     // enabling it by default is strictly safe.
     #[cfg(target_os = "windows")]
+    let machine = Machine::of(&pipeline);
+    #[cfg(target_os = "windows")]
+    let arms = fisheye_arms(ArmAsk::of(&cfg, mono), machine);
+    #[cfg(target_os = "windows")]
     tracing::info!(
-        "fisheye_export dispatch probe: src={:?} enc={:?} bd={} proj={:?} vulkan={} p010={}",
+        "fisheye_export dispatch probe: src={:?} enc={:?} bd={} proj={:?} {machine:?} {arms:?}",
         cfg.source_kind, cfg.encoder, cfg.bit_depth, cfg.projection,
-        crate::interop_windows::is_vulkan_backend(&pipeline.device),
-        pipeline.device.features().contains(wgpu::Features::TEXTURE_FORMAT_P010),
     );
 
     #[cfg(target_os = "windows")]
     {
-        let try_gpu_resident = std::env::var_os("VR180_NO_GPU_RESIDENT").is_none()
-            && std::env::var_os("VR180_EXPORT_FORCE_CPU").is_none()
-            && !mono
-            && cfg.source_kind.is_dual_stream()
-            && matches!(cfg.encoder, EncoderBackend::HevcNvenc)
-            && cfg.bit_depth == 10
-            && matches!(cfg.projection, FisheyeExportProjection::HalfEquirect | FisheyeExportProjection::Fisheye | FisheyeExportProjection::Reframe { .. })
-            && crate::interop_windows::is_vulkan_backend(&pipeline.device)
-            && pipeline.device.features().contains(wgpu::Features::TEXTURE_FORMAT_P010)
-            && cfg.denoise_strength <= 0.0; // denoise needs CPU frames → portable path
-        if try_gpu_resident {
+        if arms.gpu_resident {
             let swap = cfg.source_kind.dual_stream_iter_swap(cfg.fisheye_swap_eyes);
             let ctx = crate::interop_windows::VulkanImportCtx::from_wgpu(
                 &pipeline.adapter, &pipeline.device,
@@ -1971,21 +2160,8 @@ fn export_fisheye_inner(
         // single-stream d3d11va iterator shares the WHOLE converted frame
         // and the arm splits the halves with two GPU copies — same
         // projection/color/encode tails. Single-segment only (generic
-        // files don't chain).
-        let src_ok = cfg.source_kind.is_dual_stream()
-            || (cfg.source_kind.is_single_stream_pair() && cfg.segments.len() <= 1);
-        let can_try = std::env::var_os("VR180_EXPORT_FORCE_CPU").is_none()
-            && !mono
-            && src_ok
-            && matches!(cfg.encoder,
-                EncoderBackend::Libx265 | EncoderBackend::HevcNvenc
-                | EncoderBackend::ProResKs)
-            && matches!(cfg.projection, FisheyeExportProjection::HalfEquirect | FisheyeExportProjection::Fisheye | FisheyeExportProjection::Reframe { .. })
-            && (cfg.bit_depth == 10 || cfg.bit_depth == 8)
-            && crate::interop_windows::is_vulkan_backend(&pipeline.device)
-            && pipeline.device.features().contains(wgpu::Features::TEXTURE_FORMAT_P010)
-            && cfg.denoise_strength <= 0.0; // denoise needs CPU frames → portable path
-        if can_try {
+        // files don't chain). Which exports take the arm: `fisheye_arms`.
+        if arms.zero_copy {
             let ctx = crate::interop_windows::VulkanImportCtx::from_wgpu(
                 &pipeline.adapter, &pipeline.device,
             );
@@ -2031,31 +2207,12 @@ fn export_fisheye_inner(
                             .unwrap_or_else(|| "CPU export path — GPU decode init failed".into())));
                 }
             }
-        } else if cfg.source_kind.is_raw_video() {
-            // A raw take has no video decoder to keep on the GPU: this loop
-            // is its path on every platform (frames unpacked on the CPU,
-            // demosaiced, projected and graded on the GPU), not a fallback,
-            // so there is nothing to warn of.
-        } else if std::env::var_os("VR180_EXPORT_FORCE_CPU").is_none() {
+        } else if let Some(reason) = arms.portable_note {
             // Landed on the portable serial loop — say WHY (the user-visible
-            // symptom is just "export is slow with the GPU idle").
-            let reason = if mono {
-                "a single-eye source has no GPU fast path yet"
-            } else if !cfg.source_kind.is_dual_stream()
-                && !cfg.source_kind.is_single_stream_pair()
-            {
-                "no GPU fast path for this source type"
-            } else if cfg.source_kind.is_single_stream_pair() && cfg.segments.len() > 1 {
-                "multi-segment single-stream (SBS / stacked) source has no GPU fast path"
-            } else if !crate::interop_windows::is_vulkan_backend(&pipeline.device) {
-                "DX12 backend (Vulkan unavailable)"
-            } else if !pipeline.device.features().contains(wgpu::Features::TEXTURE_FORMAT_P010) {
-                "GPU lacks P010 support"
-            } else if cfg.denoise_strength > 0.0 {
-                "noise reduction is CPU-only"
-            } else {
-                "encoder/bit-depth not GPU-path capable"
-            };
+            // symptom is just "export is slow with the GPU idle"). Not for a
+            // raw take: it has no video decoder to keep on the GPU, and this
+            // loop is its path on every platform (frames unpacked on the CPU,
+            // demosaiced, projected and graded on the GPU), not a fallback.
             set_export_path_note(Some(format!("CPU export path — {reason}")));
         }
     }
@@ -2952,6 +3109,7 @@ pub fn export_eac(
 ) -> Result<()> {
     let mut cfg = cfg;
     set_export_path_note(None); // fresh export — no slow-path note yet
+    settle_hardware_encoder(&mut cfg, &pipeline);
     // A reframed view is not VR180 — never tag it as one.
     if cfg.projection.is_reframe() {
         cfg.inject_apmp = false;
@@ -3064,20 +3222,8 @@ fn export_eac_inner(
     // P010 + no denoise; ANY failure falls through to the portable path.
     #[cfg(target_os = "windows")]
     {
-        let encoder_ok = match cfg.encoder {
-            EncoderBackend::HevcNvenc => cfg.bit_depth == 10,
-            EncoderBackend::ProResKs => true,
-            EncoderBackend::Libx265 => matches!(cfg.bit_depth, 8 | 10),
-            _ => false,
-        };
-        let try_gpu_resident = std::env::var_os("VR180_NO_GPU_RESIDENT").is_none()
-            && std::env::var_os("VR180_EXPORT_FORCE_CPU").is_none()
-            && encoder_ok
-            && matches!(cfg.projection, FisheyeExportProjection::HalfEquirect | FisheyeExportProjection::Fisheye | FisheyeExportProjection::Reframe { .. })
-            && crate::interop_windows::is_vulkan_backend(&pipeline.device)
-            && pipeline.device.features().contains(wgpu::Features::TEXTURE_FORMAT_P010)
-            && cfg.denoise_strength <= 0.0; // denoise is macOS-only anyway
-        if try_gpu_resident {
+        let arms = eac_arms(ArmAsk::of(&cfg, false), Machine::of(&pipeline));
+        if arms.gpu {
             let ctx = crate::interop_windows::VulkanImportCtx::from_wgpu(
                 &pipeline.adapter, &pipeline.device,
             );
@@ -3088,7 +3234,7 @@ fn export_eac_inner(
             );
             match (ctx, iter) {
                 (Some(ctx), Ok(iter)) => {
-                    if matches!(cfg.encoder, EncoderBackend::HevcNvenc) {
+                    if arms.cuda_tail {
                         tracing::info!("export_eac: GPU-RESIDENT NVENC(CUDA) path ENGAGED");
                     } else {
                         tracing::info!(
@@ -3098,7 +3244,7 @@ fn export_eac_inner(
                     match export_eac_gpu_resident(
                         Arc::clone(&pipeline), cfg.clone(), per_eye.clone(),
                         (lens_l, lens_r),
-                        ctx, iter, &mut progress_cb, Arc::clone(&cancel),
+                        ctx, iter, arms.cuda_tail, &mut progress_cb, Arc::clone(&cancel),
                     ) {
                         Ok(()) => return Ok(()),
                         Err(e) => {
@@ -3122,20 +3268,9 @@ fn export_eac_inner(
                             .unwrap_or_else(|| "CPU export path — GPU decode init failed".into())));
                 }
             }
-        } else if std::env::var_os("VR180_EXPORT_FORCE_CPU").is_none()
-            && std::env::var_os("VR180_NO_GPU_RESIDENT").is_none()
-        {
+        } else if let Some(reason) = arms.portable_note {
             // Say WHY the fast arm was skipped (the user-visible symptom is
             // just "export is slow with the GPU idle").
-            let reason = if !crate::interop_windows::is_vulkan_backend(&pipeline.device) {
-                "DX12 backend (Vulkan unavailable)"
-            } else if !pipeline.device.features().contains(wgpu::Features::TEXTURE_FORMAT_P010) {
-                "GPU lacks P010 support"
-            } else if !encoder_ok {
-                "encoder/bit-depth not GPU-path capable"
-            } else {
-                "noise reduction is CPU-only"
-            };
             set_export_path_note(Some(format!("CPU export path — {reason}")));
         }
     }
@@ -3638,6 +3773,7 @@ fn export_eac_gpu_resident(
     (lens_l, lens_r): (crate::gpu::EacLensAdjust, crate::gpu::EacLensAdjust),
     ctx: crate::interop_windows::VulkanImportCtx,
     iter: crate::fisheye_decode::SegmentedD3d11SharedStreamPairIter,
+    nvenc_tail: bool,
     progress_cb: &mut impl FnMut(ExportProgress),
     cancel: Arc<AtomicBool>,
 ) -> Result<()> {
@@ -3645,10 +3781,15 @@ fn export_eac_gpu_resident(
     use crate::gpu::Lens;
     use crate::fisheye_decode::SharedEacPair;
 
-    // NVENC keeps the fully GPU-resident CUDA handoff; ProRes / libx265
-    // take the readback encode tail (same split as the OSV arms) — the
+    // NVENC on a machine with CUDA keeps the fully GPU-resident handoff
+    // (`nvenc_tail`, from `eac_arms`); every other encoder takes the
+    // readback encode tail (same split as the OSV arms) — the
     // decode/assemble/project/color front end is identical either way.
-    let nvenc_tail = matches!(cfg.encoder, EncoderBackend::HevcNvenc);
+    // The CUDA bindings panic where their library is not: asked again here,
+    // so that no caller can reach them without it.
+    if nvenc_tail {
+        crate::nvenc_cuda::available().map_err(|why| Error::Ffmpeg(format!("CUDA: {why}")))?;
+    }
 
     // Bind the device-0 primary CUDA context to THIS thread; ffmpeg's CUDA
     // hwdevice + our external-memory imports both share it. NVENC tail only —
@@ -3875,8 +4016,8 @@ fn export_eac_gpu_resident(
 
         // Import both streams (RGBA16, native res) + assemble the two lens
         // crosses on the GPU (16-bit, so the 10 bits survive).
-        let s0_tex = unsafe { ctx.import_rgba16(&pipeline.device, &sp.s0) };
-        let s4_tex = unsafe { ctx.import_rgba16(&pipeline.device, &sp.s4) };
+        let s0_tex = unsafe { ctx.import_rgba16(&pipeline.device, &sp.s0) }?;
+        let s4_tex = unsafe { ctx.import_rgba16(&pipeline.device, &sp.s4) }?;
         let cross_a = pipeline.rgba16_to_eac_cross(&s0_tex, &s4_tex, Lens::A, dims)?;
         let cross_b = pipeline.rgba16_to_eac_cross(&s0_tex, &s4_tex, Lens::B, dims)?;
 
@@ -4399,11 +4540,11 @@ fn export_fisheye_osv_zerocopy_d3d11(
             // SBS frame arrives whole and is split with two GPU copies.
             let (l_tex, r_tex) = match &sp {
                 ZcFisheyeFrame::Pair(p) => (
-                    unsafe { ctx.import_rgba16(&pipeline.device, &p.left) },
-                    unsafe { ctx.import_rgba16(&pipeline.device, &p.right) },
+                    unsafe { ctx.import_rgba16(&pipeline.device, &p.left) }?,
+                    unsafe { ctx.import_rgba16(&pipeline.device, &p.right) }?,
                 ),
                 ZcFisheyeFrame::Sbs(f) => {
-                    let full = unsafe { ctx.import_rgba16(&pipeline.device, &f.tex) };
+                    let full = unsafe { ctx.import_rgba16(&pipeline.device, &f.tex) }?;
                     pipeline.split_pair_texture_16(&full, f.eye_w, f.eye_h, 33, f.layout)?
                 }
             };
@@ -4589,6 +4730,10 @@ fn export_fisheye_osv_gpu_resident(
 ) -> Result<()> {
     use crate::nvenc_cuda::{CudaNvencEncoder, SharedP010Frame};
 
+    // The CUDA bindings panic where their library is not: asked here as
+    // well as in `fisheye_arms`, so that no caller can reach them without it.
+    crate::nvenc_cuda::available().map_err(|why| Error::Ffmpeg(format!("CUDA: {why}")))?;
+
     // Bind the device-0 primary CUDA context to THIS thread; ffmpeg's CUDA
     // hwdevice + our external-memory imports both share it.
     let _cuda = cudarc::driver::CudaDevice::new(0)
@@ -4746,8 +4891,8 @@ fn export_fisheye_osv_gpu_resident(
         };
 
         // Import + project + color (same as the readback path).
-        let l_tex = unsafe { ctx.import_rgba16(&pipeline.device, &sp.left) };
-        let r_tex = unsafe { ctx.import_rgba16(&pipeline.device, &sp.right) };
+        let l_tex = unsafe { ctx.import_rgba16(&pipeline.device, &sp.left) }?;
+        let r_tex = unsafe { ctx.import_rgba16(&pipeline.device, &sp.right) }?;
         let (left16, right16) = project_texture_eyes_16(&pipeline, &l_tex, &r_tex, &job)?;
         let (left_g, right_g) = pipeline.apply_color_stack_pair_16(
             &left16, &right16, cfg.eye_w, cfg.eye_h, &color_plan,
@@ -5111,6 +5256,125 @@ fn apply_color_stack_rgb8_sbs(
         out[o + half..o + row].copy_from_slice(&r[y * half..(y + 1) * half]);
     }
     Ok(out)
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod arm_tests {
+    use super::*;
+
+    const NVIDIA: Machine = Machine { vulkan: true, p010: true, cuda: true, no_gpu_resident: false, force_cpu: false };
+    /// A GPU that is not NVIDIA's (or an NVIDIA one whose CUDA library does
+    /// not load): everything but the CUDA arms.
+    const NO_CUDA: Machine = Machine { cuda: false, ..NVIDIA };
+
+    fn ask(kind: SourceKind, encoder: EncoderBackend, bit_depth: u8) -> ArmAsk {
+        ArmAsk { kind, segments: 1, mono: false, encoder, bit_depth, denoise: false }
+    }
+
+    /// The export that crashed on a PC with an AMD card: the default
+    /// hardware H.265 of a camera's two-stream file. Without CUDA it never
+    /// reaches the arm that calls the CUDA library, and still decodes and
+    /// projects on the GPU.
+    #[test]
+    fn a_machine_without_cuda_never_takes_a_cuda_arm() {
+        for encoder in [EncoderBackend::HevcNvenc, EncoderBackend::HevcAmf, EncoderBackend::HevcQsv] {
+            for kind in [SourceKind::Insta360Insv, SourceKind::DjiOsv] {
+                let arms = fisheye_arms(ask(kind, encoder, 10), NO_CUDA);
+                assert_eq!(arms, FisheyeArms { gpu_resident: false, zero_copy: true, portable_note: None }, "{kind:?} {encoder:?}");
+            }
+            let arms = eac_arms(ask(SourceKind::GoProEac, encoder, 10), NO_CUDA);
+            assert_eq!(arms, EacArms { gpu: true, cuda_tail: false, portable_note: None }, "{encoder:?}");
+        }
+        // With it, NVENC's ten-bit export is the CUDA one, and no other is.
+        assert!(fisheye_arms(ask(SourceKind::Insta360Insv, EncoderBackend::HevcNvenc, 10), NVIDIA).gpu_resident);
+        assert!(eac_arms(ask(SourceKind::GoProEac, EncoderBackend::HevcNvenc, 10), NVIDIA).cuda_tail);
+        for encoder in [EncoderBackend::HevcAmf, EncoderBackend::HevcQsv, EncoderBackend::Libx265, EncoderBackend::ProResKs] {
+            assert!(!fisheye_arms(ask(SourceKind::Insta360Insv, encoder, 10), NVIDIA).gpu_resident, "{encoder:?}");
+            assert!(!eac_arms(ask(SourceKind::GoProEac, encoder, 10), NVIDIA).cuda_tail, "{encoder:?}");
+        }
+        assert!(!fisheye_arms(ask(SourceKind::Insta360Insv, EncoderBackend::HevcNvenc, 8), NVIDIA).gpu_resident);
+    }
+
+    /// What an NVIDIA machine was given before the decision was one
+    /// function, case by case.
+    #[test]
+    fn an_nvidia_machine_takes_the_arms_it_took() {
+        let fast = FisheyeArms { gpu_resident: false, zero_copy: true, portable_note: None };
+        assert_eq!(fisheye_arms(ask(SourceKind::DjiOsv, EncoderBackend::HevcNvenc, 10), NVIDIA), FisheyeArms { gpu_resident: true, ..fast });
+        assert_eq!(fisheye_arms(ask(SourceKind::DjiOsv, EncoderBackend::Libx265, 8), NVIDIA), fast);
+        assert_eq!(fisheye_arms(ask(SourceKind::DjiOsv, EncoderBackend::ProResKs, 10), NVIDIA), fast);
+        // One stream with both eyes: the readback arm, a single file only.
+        assert_eq!(fisheye_arms(ask(SourceKind::KandaoQoocam, EncoderBackend::HevcNvenc, 10), NVIDIA), fast);
+        let chained = ArmAsk { segments: 2, ..ask(SourceKind::SbsFisheye, EncoderBackend::HevcNvenc, 10) };
+        assert_eq!(fisheye_arms(chained, NVIDIA).portable_note, Some("multi-segment single-stream (SBS / stacked) source has no GPU fast path"));
+        // A raw take's loop is the portable one, and nothing is said of it.
+        assert_eq!(fisheye_arms(ask(SourceKind::X6Raw, EncoderBackend::HevcNvenc, 10), NVIDIA), FisheyeArms { gpu_resident: false, zero_copy: false, portable_note: None });
+        assert_eq!(fisheye_arms(ask(SourceKind::BlackmagicRaw, EncoderBackend::HevcNvenc, 10), NVIDIA).portable_note, Some("no GPU fast path for this source type"));
+        let one_eye = ArmAsk { mono: true, ..ask(SourceKind::Insta360Insv, EncoderBackend::HevcNvenc, 10) };
+        assert_eq!(fisheye_arms(one_eye, NVIDIA).portable_note, Some("a single-eye source has no GPU fast path yet"));
+        // No Vulkan, no P010: the portable loop, and why.
+        let osv = ask(SourceKind::DjiOsv, EncoderBackend::HevcNvenc, 10);
+        assert_eq!(fisheye_arms(osv, Machine { vulkan: false, ..NVIDIA }), FisheyeArms { gpu_resident: false, zero_copy: false, portable_note: Some("DX12 backend (Vulkan unavailable)") });
+        assert_eq!(fisheye_arms(osv, Machine { p010: false, ..NVIDIA }).portable_note, Some("GPU lacks P010 support"));
+        // The switches: the CUDA arm off leaves the readback arm; every arm off says nothing.
+        assert_eq!(fisheye_arms(osv, Machine { no_gpu_resident: true, ..NVIDIA }), fast);
+        assert_eq!(fisheye_arms(osv, Machine { force_cpu: true, ..NVIDIA }), FisheyeArms { gpu_resident: false, zero_copy: false, portable_note: None });
+
+        // `.360`: NVENC at ten bits alone, the others at either depth.
+        let eac = |encoder, depth| eac_arms(ask(SourceKind::GoProEac, encoder, depth), NVIDIA);
+        assert_eq!(eac(EncoderBackend::HevcNvenc, 10), EacArms { gpu: true, cuda_tail: true, portable_note: None });
+        assert_eq!(eac(EncoderBackend::HevcNvenc, 8), EacArms { gpu: false, cuda_tail: false, portable_note: Some("encoder/bit-depth not GPU-path capable") });
+        assert_eq!(eac(EncoderBackend::Libx265, 8), EacArms { gpu: true, cuda_tail: false, portable_note: None });
+        assert_eq!(eac(EncoderBackend::ProResKs, 10), EacArms { gpu: true, cuda_tail: false, portable_note: None });
+        let off = eac_arms(ask(SourceKind::GoProEac, EncoderBackend::HevcNvenc, 10), Machine { no_gpu_resident: true, ..NVIDIA });
+        assert_eq!(off, EacArms { gpu: false, cuda_tail: false, portable_note: None });
+    }
+}
+
+#[cfg(test)]
+mod encoder_ladder_tests {
+    use super::*;
+    use crate::gpu::GpuVendor;
+
+    /// "Hardware" is the encoder of the machine's own GPU, and an export
+    /// that cannot open it goes on to the other makers' and ends on the
+    /// software one.
+    #[test]
+    fn the_hardware_encoder_is_the_gpus_own_and_steps_down_to_software() {
+        assert_eq!(EncoderBackend::hardware_h265(GpuVendor::Nvidia), EncoderBackend::HevcNvenc);
+        assert_eq!(EncoderBackend::hardware_h265(GpuVendor::Amd), EncoderBackend::HevcAmf);
+        assert_eq!(EncoderBackend::hardware_h265(GpuVendor::Intel), EncoderBackend::HevcQsv);
+        assert_eq!(EncoderBackend::hardware_h265(GpuVendor::Other), EncoderBackend::HevcNvenc);
+        assert_eq!(GpuVendor::of_pci(0x1002), GpuVendor::Amd);
+        assert_eq!(GpuVendor::of_pci(0x10DE), GpuVendor::Nvidia);
+        assert_eq!(GpuVendor::of_pci(0x8086), GpuVendor::Intel);
+        assert_eq!(GpuVendor::of_pci(0x5143), GpuVendor::Other);
+
+        for first in [EncoderBackend::HevcNvenc, EncoderBackend::HevcAmf, EncoderBackend::HevcQsv] {
+            let ladder = first.h265_ladder();
+            assert_eq!(ladder.len(), 4, "{first:?}");
+            assert_eq!(ladder[0], first);
+            assert!(ladder[..3].iter().all(|e| e.is_hw_h265()));
+            assert_eq!(ladder[3], EncoderBackend::Libx265);
+            let mut seen = ladder.clone();
+            seen.dedup();
+            assert_eq!(seen.len(), 4, "{first:?}: an encoder twice");
+        }
+        // The software encoder and ProRes are opened or the export fails.
+        assert_eq!(EncoderBackend::Libx265.h265_ladder(), vec![EncoderBackend::Libx265]);
+        assert_eq!(EncoderBackend::ProResKs.h265_ladder(), vec![EncoderBackend::ProResKs]);
+        assert_eq!(EncoderBackend::VideoToolbox.h265_ladder(), vec![EncoderBackend::VideoToolbox]);
+
+        // What the export bar says of a step down; nothing when there was none.
+        assert_eq!(stepped_down_note(EncoderBackend::HevcNvenc, EncoderBackend::HevcNvenc, 8192, 4096), None);
+        assert_eq!(stepped_down_note(EncoderBackend::HevcNvenc, EncoderBackend::Libx265, 8192, 4096).as_deref(), Some("NVENC unavailable — CPU H.265 encode"));
+        assert_eq!(stepped_down_note(EncoderBackend::HevcNvenc, EncoderBackend::Libx265, 13120, 6560).as_deref(),
+            Some("frame larger than the NVIDIA encoder takes (8192 px) — CPU H.265 encode"));
+        assert_eq!(stepped_down_note(EncoderBackend::HevcAmf, EncoderBackend::Libx265, 8192, 4096).as_deref(),
+            Some("the AMF hardware encoder did not open for this frame — CPU H.265 encode"));
+        assert_eq!(stepped_down_note(EncoderBackend::HevcAmf, EncoderBackend::HevcQsv, 8192, 4096).as_deref(),
+            Some("the AMF hardware encoder did not open for this frame — Quick Sync H.265 encode"));
+    }
 }
 
 #[cfg(test)]
