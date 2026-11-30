@@ -2213,9 +2213,10 @@ fn run_fisheye(
                         "decoder (fisheye): ZERO-COPY d3d11va→Vulkan path ENGAGED \
                          (full-res P010, no CPU download/swscale)"
                     );
-                    return run_fisheye_zerocopy(
+                    let trim_in = control.settings.read().trim_in_s;
+                    return run_fisheye_frames(
                         pipeline, cfg, control, kind, fps, dt, eye_w, eye_h,
-                        ctx, iter, frame_tx, cmd_rx,
+                        D3d11Feed::new(iter, ctx, trim_in, fps)?, frame_tx, cmd_rx,
                     );
                 }
                 (c, i) => {
@@ -3051,531 +3052,174 @@ fn stab_diagnostic_line(
     tracing::info!("f={frame_idx:>4} stab={stab_mag:>6.2}° (yaw={yaw:+6.2} pitch={pitch:+6.2} roll={roll:+6.2}) intra-Δ={intra_d:.3}°");
 }
 
-/// Holds one source frame's GPU-resident resources alive together: the shared
-/// D3D11 pair and the two wgpu P010 textures imported from it. The imports
-/// **alias** the pair's D3D11 memory, so the pair must outlive them — bundling
-/// them guarantees that. Kept in a short retire queue so a frame is freed only
-/// a couple of frames after it stops being projected; by then the GPU has
-/// finished sampling it. (We can't block-poll for GPU completion on this
-/// thread without risking the cross-thread wgpu deadlock from Lesson #1, so we
-/// defer the drop instead of fencing.)
-#[cfg(target_os = "windows")]
-struct FrameHold {
-    /// Held for its `Drop` (closes NT handles / releases D3D11 textures) and
-    /// for `pts_s`. Field is read, so no underscore needed.
-    pair: vr180_pipeline::fisheye_decode::ZcFisheyeFrame,
-    /// The two eyes' RGBA16 textures at working res. Dual-stream sources
-    /// import one per eye (aliasing the D3D11 memory in `pair`); a generic
-    /// SBS frame imports whole and these are the split halves (GPU copies).
-    l_tex: wgpu::Texture,
-    r_tex: wgpu::Texture,
-    /// SBS only: the imported full-frame alias the halves were copied from.
-    /// Held for the same deferred-drop window as `pair` so the D3D11 memory
-    /// outlives the in-flight split copy.
-    _full_tex: Option<wgpu::Texture>,
-}
-
-/// Push a just-replaced frame onto the retire queue and drop anything older
-/// than the last two frames (deferred GPU-completion drop — see [`FrameHold`]).
-#[cfg(target_os = "windows")]
-fn retire_frame(
-    q: &mut std::collections::VecDeque<FrameHold>,
-    old: Option<FrameHold>,
-) {
-    if let Some(fh) = old {
-        q.push_back(fh);
-        while q.len() > 2 { q.pop_front(); }
-    }
-}
-
-/// Windows zero-copy fisheye decoder loop (DJI OSV dual-stream).
+/// The Windows zero-copy decoders as a preview feed: D3D11 hardware decode
+/// on a thread of its own, each eye a shared texture already converted to
+/// 16-bit RGB and box-downscaled to the working size on the D3D11 side (no
+/// download, no swscale), imported into wgpu as the frame is taken into
+/// hand. A camera's two-stream file (a chain of them too), or one stream
+/// with both eyes, which arrives whole and is split by two GPU copies.
 ///
-/// Mirrors [`run_fisheye`]'s pacing / pause-resume / seek / trim / live-stab /
-/// live-calib semantics, but the pixel source is GPU-resident: a worker
-/// sub-thread decodes both streams with `d3d11va` and shares each eye out as an
-/// NT-handle P010 texture (no CPU download, no swscale); this thread imports
-/// each into wgpu's Vulkan device (zero-copy memory alias) and projects the
-/// P010 planes directly (plane-aspect views into the projection kernel).
-///
-/// Honors both output modes: `HalfEquirect` (RS-corrected when OSV stab is on)
-/// and `Fisheye` (raw stabilized fisheye SBS), each via the matching RGBA16
-/// texture-input projection — so the live preview matches the export 1:1.
-/// v1 limitation vs the CPU path: the `Fisheye` projection applies frame-level
-/// stabilization only (no per-row RS), matching the GPU-resident export.
+/// The thread tags what it sends with a generation; a seek raises it, and
+/// frames of an older one are dropped unseen. A frame that is replaced is
+/// kept until two more have come: this thread cannot wait on the GPU (the
+/// window's renderer shares the device), so the shared textures are let go
+/// late instead, once the GPU has surely done reading them.
 #[cfg(target_os = "windows")]
-fn run_fisheye_zerocopy(
-    pipeline: Arc<vr180_pipeline::gpu::Device>,
-    cfg: &DecoderConfig,
-    control: Arc<DecoderControl>,
-    kind: vr180_pipeline::SourceKind,
-    fps: f32,
-    dt: f64,
-    eye_w: u32,
-    eye_h: u32,
+struct D3d11Feed {
+    pair_rx: Receiver<(u64, vr180_pipeline::fisheye_decode::ZcFisheyeFrame)>,
+    seek_tx: Sender<f64>,
+    expected_gen: u64,
     ctx: vr180_pipeline::interop_windows::VulkanImportCtx,
-    iter: vr180_pipeline::fisheye_decode::ZcFisheyeSource,
-    frame_tx: Sender<DecodedFrame>,
-    cmd_rx: Receiver<DecoderCommand>,
-) -> anyhow::Result<()> {
-    use vr180_pipeline::fisheye_decode::ZcFisheyeFrame;
+    held: Option<D3d11Held>,
+    retired: std::collections::VecDeque<D3d11Held>,
+    dims: (u32, u32),
+}
 
-    // Automatic eye-exposure matching (X6): one GPU-resident state per
-    // preview stream + a non-blocking readout ring for the UI.
-    let eye_match_state = pipeline.create_eye_match_state();
-    let mut eye_match_rb = pipeline.create_eye_match_readback();
-    let timeline = clip_timeline(cfg, kind);
+/// One frame of [`D3d11Feed`]: the wgpu textures over the shared D3D11
+/// textures' memory, and the frame that owns those (its `Drop` closes the
+/// NT handles and releases the D3D11 textures), together.
+#[cfg(target_os = "windows")]
+struct D3d11Held {
+    left: wgpu::Texture,
+    right: wgpu::Texture,
+    /// One stream with both eyes: the imported whole frame the halves were
+    /// copied from, kept as long so that it outlives the copy in flight.
+    _whole: Option<wgpu::Texture>,
+    frame: vr180_pipeline::fisheye_decode::ZcFisheyeFrame,
+}
 
-    // ── Worker sub-thread: decode + share (D3D11 only, never touches wgpu) ──
-    enum IterCmd { Seek(f64) }
-    let (pair_tx, pair_rx) = crossbeam_channel::bounded::<(u64, ZcFisheyeFrame)>(8);
-    let (iter_cmd_tx, iter_cmd_rx) = crossbeam_channel::bounded::<IterCmd>(8);
-    let (dims_tx, dims_rx) = crossbeam_channel::bounded::<(u32, u32)>(1);
-
-    let initial_trim_in = control.settings.read().trim_in_s;
-    let mut iter = iter;
-    let _decode_handle = std::thread::spawn(move || {
-        if let Some(t_in) = initial_trim_in {
-            if t_in > 0.001 { let _ = iter.seek(t_in); }
-        }
-        let (sw, sh) = iter.eye_dims();
-        if dims_tx.send((sw, sh)).is_err() { return; }
-        let mut gen: u64 = 0;
-        loop {
-            while let Ok(cmd) = iter_cmd_rx.try_recv() {
-                match cmd {
-                    IterCmd::Seek(t) => {
-                        let _ = iter.seek(t);
-                        gen = gen.wrapping_add(1);
-                        // Decode forward to the frame AT t and yield it first
-                        // (seek lands on the keyframe ≤ t; same as the CPU path).
-                        let dtl = 1.0 / (fps.max(1e-3) as f64);
-                        for _ in 0..1200 {
-                            match iter.next() {
-                                Ok(Some(p)) => {
-                                    if p.pts_s() >= t - dtl * 0.5 {
-                                        if pair_tx.send((gen, p)).is_err() { return; }
-                                        break;
-                                    }
+#[cfg(target_os = "windows")]
+impl D3d11Feed {
+    /// Start the decoder's thread (D3D11 alone, never wgpu) at `trim_in`.
+    fn new(
+        mut source: vr180_pipeline::fisheye_decode::ZcFisheyeSource,
+        ctx: vr180_pipeline::interop_windows::VulkanImportCtx,
+        trim_in: Option<f64>,
+        fps: f32,
+    ) -> anyhow::Result<Self> {
+        let (pair_tx, pair_rx) = crossbeam_channel::bounded(8);
+        let (seek_tx, seek_rx) = crossbeam_channel::bounded::<f64>(8);
+        let (dims_tx, dims_rx) = crossbeam_channel::bounded::<(u32, u32)>(1);
+        std::thread::spawn(move || {
+            if let Some(t_in) = trim_in.filter(|t| *t > 0.001) {
+                let _ = source.seek(t_in);
+            }
+            if dims_tx.send(source.eye_dims()).is_err() { return; }
+            let mut gen: u64 = 0;
+            loop {
+                while let Ok(t) = seek_rx.try_recv() {
+                    let _ = source.seek(t);
+                    gen = gen.wrapping_add(1);
+                    // The seek lands on the keyframe at or before `t`: decode
+                    // forward to the frame AT `t` and hand that one over
+                    // first, as the portable feed does.
+                    let dt = 1.0 / (fps.max(1e-3) as f64);
+                    for _ in 0..1200 {
+                        match source.next() {
+                            Ok(Some(frame)) => {
+                                if frame.pts_s() >= t - dt * 0.5 {
+                                    if pair_tx.send((gen, frame)).is_err() { return; }
+                                    break;
                                 }
-                                _ => break,
                             }
+                            _ => break,
                         }
                     }
                 }
+                match source.next() {
+                    Ok(Some(frame)) => { if pair_tx.send((gen, frame)).is_err() { break; } }
+                    Ok(None) => break,
+                    Err(e) => { tracing::warn!("zero-copy decode worker: {e}"); break; }
+                }
             }
-            match iter.next() {
-                Ok(Some(p)) => { if pair_tx.send((gen, p)).is_err() { break; } }
-                Ok(None) => break,
-                Err(e) => { tracing::warn!("zero-copy decode worker: {e}"); break; }
-            }
-        }
-    });
-
-    let (src_w, src_h) = match dims_rx.recv() {
-        Ok(d) => d,
-        Err(_) => anyhow::bail!("zero-copy decode worker failed to start"),
-    };
-    tracing::info!("decoder (fisheye/zc): native eye dims = {}x{} (full-res zero-copy)", src_w, src_h);
-
-    // ── Per-eye calibration + stabilization from the OSV protobuf ────
-    let mut dji_osv_imu = load_dji_imu_progressive(cfg, kind, &control, src_w, src_h);
-
-    // `src_w`/`src_h` ARE the working (downscaled) dims the worker yields — the
-    // D3D11 side already converted P010→RGBA16 AND box-downscaled to this res,
-    // so the projection minifies only mildly (single tap, no alias) and we
-    // import a clean single-plane RGBA16. Calib resolves against THIS res (the
-    // projection samples the imported working-res texture).
-    let mut cached_gen = control.settings_generation.load(Ordering::SeqCst);
-    let view = resolve_fisheye_view(
-        &control.settings.read(), kind, src_w, src_h, dji_osv_imu.as_ref(),
-        LensViewSize::Long(eye_w.max(eye_h)),
-    );
-    let (mut calib_left, mut calib_right, mut lens_dims) = (view.left, view.right, view.lens_dims);
-    tracing::info!(
-        "decoder (fisheye/zc): initial calib L fx={:.1} cx={:.1} cy={:.1} | R fx={:.1} cx={:.1} cy={:.1}",
-        calib_left.fx, calib_left.cx, calib_left.cy, calib_right.fx, calib_right.cx, calib_right.cy
-    );
-
-    // Whole-chain frame count (matches the CPU worker) — probing cfg.path
-    // alone covered only segment 0 of a merged recording, truncating the
-    // stab table to identity past the first seam.
-    let total_frames = timeline_frames_or(timeline.as_deref(), segments_total_frames(&cfg.segments)).max(1);
-    let compute_stab = |osv: Option<&vr180_fisheye::DjiOsvImu>,
-                        control: &DecoderControl| -> Option<Vec<EquirectRotation>> {
-        let osv = osv?;
-        let s = control.settings.read();
-        let (max_corr_deg, smooth_ms) = s.stab_cap_and_window();
-        let responsiveness = s.dji_responsiveness;
-        drop(s);
-        match vr180_pipeline::dji_imu::compute_dji_stabilization(
-            osv, total_frames, max_corr_deg, smooth_ms, fps, responsiveness,
-        ) {
-            Ok(stab) => Some(stab.per_frame),
-            Err(e) => { tracing::warn!("zc: dji stab failed: {e}"); None }
-        }
-    };
-    let mut stab_rotations: Option<Vec<EquirectRotation>> = None;
-    let mut last_stabilize_state = false;
-    if control.settings.read().stabilize {
-        last_stabilize_state = true;
-        // Compute now only if the full IMU is cached; the progressive-upgrade
-        // block computes stab once the background quats finish loading.
-        if control.imu_ready.load(Ordering::SeqCst) {
-            stab_rotations = compute_stab(dji_osv_imu.as_ref(), &control);
-        }
+        });
+        let dims = dims_rx.recv().map_err(|_| anyhow::anyhow!("zero-copy decode worker failed to start"))?;
+        tracing::info!("decoder (fisheye/zc): native eye dims = {}x{} (full-res zero-copy)", dims.0, dims.1);
+        Ok(Self { pair_rx, seek_tx, expected_gen: 0, ctx, held: None, retired: Default::default(), dims })
     }
 
-    // ── Pacing / control state (same model as run_fisheye) ───────────
-    let mut frame_idx: u32 = 0;
-    // The time of the first frame since the last seek (`frame_idx` 0).
-    let mut run_first_s = 0.0_f64;
-    let mut time_offset: f64 = 0.0;
-    let mut skipped_count: u32 = 0;
-    let mut start_wall: Option<std::time::Instant> = None;
-    let mut paused_offset = std::time::Duration::ZERO;
-    let mut force_render_next = false;
-    let mut expected_gen: u64 = 0;
-    if let Some(t_in) = initial_trim_in {
-        if t_in > 0.001 { time_offset = t_in; }
-    }
-
-    // Decimate >30 fps to half: the preview render contends with eframe and
-    // can't reliably make a 50 fps (20 ms) budget on this heavy 3840² 10-bit
-    // dual-stream source, so a clean locked 25 fps beats a render-bound,
-    // stuttery ~30. (Matches the CPU/VT path's behaviour.)
-    let preview_decimation: u32 = if fps > 30.5 { 2 } else { 1 };
-    let preview_fps = fps / preview_decimation as f32;
-    let preview_dt = 1.0_f64 / preview_fps as f64;
-    if preview_decimation > 1 {
-        tracing::info!("decoder (fisheye/zc): fps={:.2} → decimation {}× → {:.2} fps",
-            fps, preview_decimation, preview_fps);
-    }
-
-    let mut last_iter_end = std::time::Instant::now();
-    let mut decode_us: u128;
-
-    let recv_next_pair = |rx: &crossbeam_channel::Receiver<(u64, ZcFisheyeFrame)>, expected: u64|
-        -> Option<ZcFisheyeFrame>
-    {
+    /// The next frame of the current generation (blocking); `None` when the
+    /// thread has ended.
+    fn recv(&self) -> Option<vr180_pipeline::fisheye_decode::ZcFisheyeFrame> {
         loop {
-            match rx.recv() {
-                Ok((g, p)) if g == expected => return Some(p),
+            match self.pair_rx.recv() {
+                Ok((g, frame)) if g == self.expected_gen => return Some(frame),
                 Ok(_) => continue,
                 Err(_) => return None,
             }
         }
-    };
-
-    // `current` is the frame being shown; `retire_q` holds recently-replaced
-    // frames until the GPU is surely done with them (deferred drop, 2 deep).
-    let mut current: Option<FrameHold> = None;
-    let mut retire_q: std::collections::VecDeque<FrameHold> = std::collections::VecDeque::new();
-
-    'main: loop {
-        let stay_on_pair = control.paused.load(Ordering::SeqCst) && current.is_some();
-        if !stay_on_pair {
-            let mut p = recv_next_pair(&pair_rx, expected_gen);
-            if p.is_some() {
-                for _ in 1..preview_decimation {
-                    match pair_rx.try_recv() {
-                        Ok((g, np)) if g == expected_gen => p = Some(np),
-                        Ok(_) => {}
-                        Err(_) => break,
-                    }
-                }
-            }
-            match p {
-                Some(sp) => {
-                    // Import → single-plane RGBA16 wgpu textures aliasing the
-                    // D3D11-converted memory. Dual-stream sources give one
-                    // texture per eye; a generic SBS frame is one whole
-                    // texture split into halves by two GPU copies (the same
-                    // bridge the zero-copy export arm uses).
-                    let (l_tex, r_tex, full_tex) = match &sp {
-                        ZcFisheyeFrame::Pair(p) => (
-                            unsafe { ctx.import_rgba16(&pipeline.device, &p.left) }?,
-                            unsafe { ctx.import_rgba16(&pipeline.device, &p.right) }?,
-                            None,
-                        ),
-                        ZcFisheyeFrame::Sbs(f) => {
-                            let full = unsafe { ctx.import_rgba16(&pipeline.device, &f.tex) }?;
-                            let (l, r) = pipeline
-                                .split_pair_texture_16(&full, f.eye_w, f.eye_h, 3, f.layout)?;
-                            (l, r, Some(full))
-                        }
-                    };
-                    let prev = current.take();
-                    retire_frame(&mut retire_q, prev);
-                    current = Some(FrameHold { pair: sp, l_tex, r_tex, _full_tex: full_tex });
-                }
-                None => break 'main,
-            }
-        }
-        let fh = current.as_ref().expect("current populated above");
-        decode_us = last_iter_end.elapsed().as_micros();
-
-        // Progressive IMU: swap the calib-only partial for the full IMU once the
-        // background load finishes, then compute stabilization (auto-on if
-        // `stabilize` is set). Cheap no-op once `imu_ready`.
-        if !control.imu_ready.load(Ordering::SeqCst) && control.stab_loading.load(Ordering::SeqCst) {
-            if let Some(full) = try_upgrade_dji_imu(cfg, dji_osv_imu.as_ref()) {
-                dji_osv_imu = Some(full);
-                if control.settings.read().stabilize {
-                    stab_rotations = compute_stab(dji_osv_imu.as_ref(), &control);
-                    last_stabilize_state = true;
-                }
-                control.imu_ready.store(true, Ordering::SeqCst);
-                control.stab_loading.store(false, Ordering::SeqCst);
-                force_render_next = true; // re-render the held frame with the new IMU/stab
-                tracing::info!("decoder (fisheye): full IMU applied — stabilization enabled");
-            }
-        }
-
-        // Live stabilize toggle.
-        let now_stabilize = control.settings.read().stabilize;
-        if now_stabilize != last_stabilize_state {
-            if now_stabilize {
-                if control.imu_ready.load(Ordering::SeqCst) {
-                    stab_rotations = compute_stab(dji_osv_imu.as_ref(), &control);
-                } else if control.stab_loading.load(Ordering::SeqCst) {
-                    tracing::info!("decoder (fisheye): stabilize ON → resuming IMU load");
-                    control.imu_progress.pause.store(false, Ordering::SeqCst);
-                } else {
-                    tracing::info!("decoder (fisheye): stabilize ON → starting IMU load");
-                    spawn_dji_quat_load(cfg, &control);
-                }
-            } else {
-                tracing::info!("decoder (fisheye): stabilize OFF → pausing IMU load");
-                stab_rotations = None;
-                control.imu_progress.pause.store(true, Ordering::SeqCst);
-            }
-            last_stabilize_state = now_stabilize;
-        }
-
-        // Drain commands (seek/stop).
-        let mut seek_target: Option<f64> = None;
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd {
-                DecoderCommand::Stop => return Ok(()),
-                DecoderCommand::Seek(t) => seek_target = Some(t.max(0.0)),
-            }
-        }
-        if let Some(t) = seek_target {
-            let _ = iter_cmd_tx.send(IterCmd::Seek(t));
-            expected_gen = expected_gen.wrapping_add(1);
-            time_offset = t; frame_idx = 0; start_wall = None;
-            paused_offset = std::time::Duration::ZERO; force_render_next = true;
-            let prev = current.take(); retire_frame(&mut retire_q, prev);
-            continue 'main;
-        }
-
-        // Trim-out loop. Paced by the held frame's pts (see
-        // `preview_frame_t_rel`: holds through dropped-frame holes).
-        let frame_t_rel = preview_frame_t_rel(fh.pair.pts_s(), time_offset, frame_idx as f64 * preview_dt);
-        let frame_t_abs = time_offset + frame_t_rel;
-        if frame_idx == 0 { run_first_s = frame_t_abs; }
-        let trim = {
-            let s = control.settings.read();
-            trim_loop_target((s.trim_in_s, s.trim_out_s), !control.paused.load(Ordering::SeqCst), run_first_s, frame_t_abs, dt)
-        };
-        if let Some(in_t) = trim {
-            let _ = iter_cmd_tx.send(IterCmd::Seek(in_t));
-            expected_gen = expected_gen.wrapping_add(1);
-            time_offset = in_t; frame_idx = 0; start_wall = None;
-            paused_offset = std::time::Duration::ZERO; force_render_next = true;
-            let prev = current.take(); retire_frame(&mut retire_q, prev);
-            control.note_trim_loop(in_t);
-            continue 'main;
-        }
-
-        // Pause handling (re-render current source on slider changes).
-        if control.paused.load(Ordering::SeqCst) && !force_render_next && stay_on_pair {
-            let pause_start = std::time::Instant::now();
-            while control.paused.load(Ordering::SeqCst) {
-                std::thread::sleep(std::time::Duration::from_millis(16));
-                // A paused re-render queued a readout copy; its map completes
-                // on the UI's next present — collect it here so the readout
-                // shows the held frame's measurement.
-                if let Some(r) = pipeline.eye_match_readback_collect(&mut eye_match_rb) {
-                    *control.eye_match_readout.lock() = Some(r);
-                }
-                if control.settings_generation.load(Ordering::SeqCst) != cached_gen {
-                    force_render_next = true; break;
-                }
-                while let Ok(cmd) = cmd_rx.try_recv() {
-                    match cmd {
-                        DecoderCommand::Stop => return Ok(()),
-                        DecoderCommand::Seek(t) => {
-                            let _ = iter_cmd_tx.send(IterCmd::Seek(t.max(0.0)));
-                            expected_gen = expected_gen.wrapping_add(1);
-                            time_offset = t.max(0.0); frame_idx = 0; start_wall = None;
-                            paused_offset = std::time::Duration::ZERO; force_render_next = true;
-                            let prev = current.take(); retire_frame(&mut retire_q, prev);
-                            continue 'main;
-                        }
-                    }
-                }
-            }
-            paused_offset += pause_start.elapsed();
-        }
-
-        // Settings changed → re-resolve per-eye calib.
-        let current_gen = control.settings_generation.load(Ordering::SeqCst);
-        if current_gen != cached_gen {
-            let snap = control.settings.read();
-            let view = resolve_fisheye_view(&snap, kind, src_w, src_h, dji_osv_imu.as_ref(), LensViewSize::Long(eye_w.max(eye_h)));
-            calib_left = view.left; calib_right = view.right; lens_dims = view.lens_dims; drop(snap); cached_gen = current_gen;
-        }
-
-        // Wall-clock pacing.
-        let wall_t = start_wall
-            .get_or_insert_with(std::time::Instant::now)
-            .elapsed().as_secs_f64() - paused_offset.as_secs_f64();
-        // Decode-bound only when the decode of the whole decimation group overruns
-        // its real-time budget (preview_dt). `decode_us` covers all `preview_decimation`
-        // frames, so comparing against the FULL budget (not ½) is what keeps the 2×-
-        // decimated 50p path classified the same as the un-decimated 30p path: below
-        // budget → render-bound → drop frames and stay locked to the clock; only above
-        // it (decode truly can't sustain real time) do we rewind into smooth slow-mo.
-        // (½-budget here mis-flagged 50p as decode-bound on Macs that decode 2 frames
-        // in 20–40 ms → slow motion even though dropping frames would have kept up.)
-        let decode_bound = (decode_us as f64) > preview_dt * 1.0e6;
-        if decode_bound {
-            start_wall = Some(std::time::Instant::now()
-                - std::time::Duration::from_secs_f64(frame_t_rel) - paused_offset);
-        } else if !force_render_next && wall_t > frame_t_rel + preview_dt * 0.5 {
-            frame_idx += 1; skipped_count += 1;
-            if wall_t > frame_t_rel + 1.0 {
-                start_wall = Some(std::time::Instant::now()
-                    - std::time::Duration::from_secs_f64(frame_t_rel) - paused_offset);
-            }
-            if skipped_count % 30 == 0 {
-                tracing::debug!("decoder (fisheye/zc): render-bound, behind {:.1} ms, skipped {}",
-                    (wall_t - frame_t_rel) * 1000.0, skipped_count);
-            }
-            last_iter_end = std::time::Instant::now();
-            continue;
-        }
-
-        // ── Project each eye (P010 planar) + compose SBS ─────────────
-        let phase_t0 = std::time::Instant::now();
-        let stab_idx = vr180_pipeline::frame_timeline::stab_row(
-            timeline.as_deref(), fh.pair.pts_s(), dt,
-            (frame_t_abs / dt).round().max(0.0) as usize);
-        let absolute_frame_idx = stab_idx as u32;
-        let rot = stab_rotations.as_ref().and_then(|v| v.get(stab_idx).copied())
-            .unwrap_or(EquirectRotation::IDENTITY);
-
-        // Diagnostic: confirm frame-level stab is actually varying (rules out a
-        // "does nothing" wiring bug vs. a "wobbly = missing rolling-shutter" issue).
-        if frame_idx % 30 == 0 {
-            let tr = rot.0[0] + rot.0[4] + rot.0[8];
-            let mag = (((tr - 1.0) * 0.5).clamp(-1.0, 1.0)).acos().to_degrees();
-            tracing::info!(
-                "zc stab: idx={} mag={:.2}° (on={}, n_rots={}, rs_correct={})",
-                stab_idx, mag,
-                stab_rotations.is_some(),
-                stab_rotations.as_ref().map(|v| v.len()).unwrap_or(0),
-                control.settings.read().rs_correct,
-            );
-        }
-
-        // Each eye's rotation (stab, then the view adjustment) and its
-        // per-row matrices: the rolling-shutter correction is part of the
-        // stabilization (gated on `stabilize`, not `rs_correct`), as on the
-        // CPU and paused-still paths. `src_h` is the working-res height the
-        // projection samples.
-        let (swapped_eyes, stabilize, view_adjust) = {
-            let s = control.settings.read();
-            (s.effective_swap_eyes(), s.stabilize, s.output_view_adjust())
-        };
-        let vr180_pipeline::render::FramePose {
-            rot_left, rot_right, rows_left: rs_rows_l, rows_right: rs_rows_r,
-        } = vr180_pipeline::render::FramePose::new(
-            rot, dji_osv_imu.as_ref(), stab_idx, swapped_eyes, &view_adjust,
-            stabilize.then(|| vr180_pipeline::render::RowReadout {
-                readout_s: vr180_pipeline::dji_imu::readout_ms_for(kind, fps, dji_osv_imu.as_ref()) / 1000.0,
-                src_h, fps,
-            }),
-        );
-
-        let (left_tex, right_tex) = {
-            let (mode, aspect) = {
-                let s = control.settings.read();
-                (s.fisheye_output_mode, s.reframe_aspect)
-            };
-            // Fisheye output is a CIRCLE in a SQUARE frame (per eye) or a
-            // lens frame of its own size; a reframed view keeps the working
-            // width and takes its aspect.
-            let (ow, oh) = view_out_dims(mode, aspect, eye_w, eye_h, lens_dims);
-            let fisheye_out = mode == FisheyeOutputMode::Fisheye;
-            // The per-row correction works on the source ray, so it is the
-            // same for every output; both eyes take it or neither.
-            let (rows_l, rows_r) = vr180_pipeline::gpu::rows_for_both(rs_rows_l.as_deref(), rs_rows_r.as_deref());
-            // The imported textures are already RGBA16 at the working res (the
-            // D3D11 side did P010→RGBA16 + downscale), so project single-tap
-            // straight from them — no luma moiré, no chroma colour-fringing.
-            let (view_l, view_r) = (fh.l_tex.create_view(&Default::default()), fh.r_tex.create_view(&Default::default()));
-            // Outputs kept in slots 0 / 1: the preview's two eyes.
-            let left = EyeProjection::new(EyePicture::Rgba(&view_l), ow, oh, rot_left, calib_left)
-                .wide().fisheye_out(fisheye_out).rs_rows(rows_l).slot(0);
-            let right = EyeProjection::new(EyePicture::Rgba(&view_r), ow, oh, rot_right, calib_right)
-                .wide().fisheye_out(fisheye_out).rs_rows(rows_r).slot(1);
-            pipeline.project_eyes(&left, Some(&right))?
-        };
-        let (pe_w, pe_h) = (left_tex.width(), left_tex.height());
-        let auto_eye = control.settings.read().auto_eye_match;
-        let (sbs_tex, out_w, out_h) = compose_with_color_and_mode(
-            &pipeline, &control.settings.read(), &left_tex, &right_tex, pe_w, pe_h,
-            eye_match_arg(&eye_match_state, kind, stab_idx, auto_eye),
-        )?;
-        if matches!(kind, vr180_pipeline::SourceKind::Insta360Insv) && auto_eye {
-            if let Some(r) = pipeline.eye_match_readback_poll(&eye_match_state, &mut eye_match_rb) {
-                *control.eye_match_readout.lock() = Some(r);
-            }
-        } else {
-            eye_match_rb.clear();
-            let mut g = control.eye_match_readout.lock();
-            if g.is_some() { *g = None; }
-        }
-
-        let should_log = frame_idx < 10 || frame_idx % 60 == 0;
-        if should_log {
-            tracing::info!(
-                "perf(zc) f={:>4} wait={:>5}µs render={:>5}µs budget@{:.0}fps={:.0}µs (dec={}× native {}×{})",
-                frame_idx, decode_us, phase_t0.elapsed().as_micros(),
-                preview_fps, 1_000_000.0 / preview_fps, preview_decimation, src_w, src_h,
-            );
-        }
-
-        let out = DecodedFrame {
-            texture: Arc::new(sbs_tex),
-            width: out_w, height: out_h,
-            frame_idx: absolute_frame_idx,
-            // Shown frame's own time (its pts), not the pacing clock — keeps
-            // the zoom still (DetailCache) on the same frame as the preview
-            // even after render-bound skips. See the macOS vt-zc path.
-            timestamp_s: frame_time_s(fh.pair.pts_s(), absolute_frame_idx, dt),
-        };
-        match frame_tx.try_send(out) {
-            Ok(()) => control.wake_ui(),
-            Err(TrySendError::Full(_)) => {}
-            Err(TrySendError::Disconnected(_)) => return Ok(()),
-        }
-        force_render_next = false;
-        let now = start_wall.unwrap().elapsed().as_secs_f64() - paused_offset.as_secs_f64();
-        if now < frame_t_rel {
-            std::thread::sleep(std::time::Duration::from_secs_f64(frame_t_rel - now));
-        }
-        if !control.paused.load(Ordering::SeqCst) { frame_idx += 1; }
-        last_iter_end = std::time::Instant::now();
     }
-    Ok(())
 }
 
-/// Defer-drop a just-replaced VT zero-copy pair so its IOSurface isn't
-/// released until a couple of frames after the GPU last read it (the macOS
-/// analogue of the Windows [`retire_frame`]; we can't fence on this thread).
+#[cfg(target_os = "windows")]
+impl PreviewFeed for D3d11Feed {
+    fn tag(&self) -> &'static str { "fisheye/zc" }
+    fn thinning(&self, fps: f32) -> (u32, u32) { (1, if fps > 30.5 { 2 } else { 1 }) }
+
+    fn advance(&mut self, pipeline: &Device, thin: u32) -> anyhow::Result<bool> {
+        use vr180_pipeline::fisheye_decode::ZcFisheyeFrame;
+        let mut pulled = self.recv();
+        // More go by only where they are buffered already (see `CpuFeed`).
+        if pulled.is_some() {
+            for _ in 1..thin {
+                match self.pair_rx.try_recv() {
+                    Ok((g, next)) if g == self.expected_gen => pulled = Some(next),
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        let Some(frame) = pulled else { return Ok(false) };
+        // SAFETY: the handles are live shared RGBA16 textures of the sizes
+        // they state, on this context's adapter, for as long as `frame` is.
+        let (left, right, whole) = match &frame {
+            ZcFisheyeFrame::Pair(p) => (
+                unsafe { self.ctx.import_rgba16(&pipeline.device, &p.left) }?,
+                unsafe { self.ctx.import_rgba16(&pipeline.device, &p.right) }?,
+                None,
+            ),
+            ZcFisheyeFrame::Sbs(f) => {
+                let whole = unsafe { self.ctx.import_rgba16(&pipeline.device, &f.tex) }?;
+                let (l, r) = pipeline.split_pair_texture_16(&whole, f.eye_w, f.eye_h, 3, f.layout)?;
+                (l, r, Some(whole))
+            }
+        };
+        self.release();
+        self.held = Some(D3d11Held { left, right, _whole: whole, frame });
+        Ok(true)
+    }
+
+    fn holding(&self) -> bool { self.held.is_some() }
+
+    fn release(&mut self) {
+        if let Some(frame) = self.held.take() {
+            self.retired.push_back(frame);
+            while self.retired.len() > 2 {
+                self.retired.pop_front();
+            }
+        }
+    }
+
+    fn seek(&mut self, t: f64) -> anyhow::Result<()> {
+        let _ = self.seek_tx.send(t);
+        self.expected_gen = self.expected_gen.wrapping_add(1);
+        Ok(())
+    }
+
+    fn pts_s(&self) -> f64 { self.held.as_ref().map_or(0.0, |h| h.frame.pts_s()) }
+    fn source_dims(&self, _reframe: bool) -> (u32, u32) { self.dims }
+
+    /// The imported textures are 16-bit RGB at the working size already:
+    /// each eye is projected from its own with a single tap, into the
+    /// outputs kept for slots 0 / 1 (the preview's two eyes).
+    fn project(&mut self, pipeline: &Device, job: &EyeJob<'_>) -> anyhow::Result<(wgpu::Texture, wgpu::Texture)> {
+        let held = self.held.as_ref().ok_or_else(|| anyhow::anyhow!("no frame in hand"))?;
+        Ok(job.project_textures(pipeline, &held.left, &held.right, EyeDepth::Wide, (0, 1))?)
+    }
+
+    fn perf_cadence(&self) -> (u32, u32) { (10, 60) }
+}
+
 /// VideoToolbox zero-copy frames (macOS): both streams of a dual-stream
 /// clip, or the one stream of a side-by-side one, decoded to IOSurfaces
 /// whose planes are wrapped as textures that alias them: no host download,
