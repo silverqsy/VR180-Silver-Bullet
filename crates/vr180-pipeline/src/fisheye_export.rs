@@ -2906,7 +2906,10 @@ fn open_zero_copy_sink(
         "fisheye_export (zero-copy): P010 IOSurface decode → {} encode, \
          no CPU bounce on the decode side; per-row RS = {}",
         if cfg.spatial.is_some() { "P010 IOSurface → MV-HEVC (spatial video)" }
-        else if is_prores { "P210 IOSurface (4:2:2) → ProRes-VT (HW)" }
+        // VideoToolbox's hardware engine, or its software encoder for a
+        // frame the engine does not take (`create_zero_copy_vt_prores` logs
+        // which).
+        else if is_prores { "P210 IOSurface (4:2:2) → ProRes-VT" }
         else if cfg.bit_depth == 10 { "P010 IOSurface (Main10)" }
         else { "BGRA IOSurface (Main, 8-bit)" },
         match readout_s {

@@ -6431,7 +6431,9 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
     opened `prores_videotoolbox` with `allow_sw=0`. A frame the hardware
     engine has no session for (`-12903`) fell to `prores_ks` on the
     readback path: every frame read back, converted by swscale and encoded
-    on the processor.
+    on the processor. (So on the portable sink. On the other two sinks
+    such an export stopped with an error: found on 2026-12-01, the bullet
+    of that day below.)
     - **Where the hardware stops (M5 Max, macOS 27.2, FFmpeg 8.0.1, probed
       with synthetic frames):** about 67 megapixels a frame. Taken:
       10240×5120, 12288×5120, 16384×3072, 11520×5760, 8192×8190. Not
@@ -6577,6 +6579,88 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
         profile 0 (the inline-audio ones, the join's) now write Proxy
         files; nothing in them goes by the profile. The two new tests are
         not gated; on a Mac they run on the CPU encoder.
+    - **MAC SIDE PULLED IT (2026-12-01, Mac):** `5b29404` to `453a795`, the
+      four commits of the bullet above. It builds; tests braw 6, core 63,
+      fisheye 91, gui 94, pipeline 329 (the two new ones run on the CPU
+      encoder here); no changed line lies inside a macOS-gated item.
+      - **Which exports of a Mac reach the changed function.** None, as
+        things are. A ProRes export of a Mac asks `prores_videotoolbox`,
+        and each of the three sinks opens it on the surface route
+        (`create_zero_copy_vt_prores`), which the range does not touch.
+        `create_with_bit_depth` is handed `ProResKs` only as the fallback
+        of `open_portable_sink`, when VideoToolbox takes a frame neither
+        in hardware nor in software (no frame size was found that it does
+        not take), and `ProResVideoToolbox` by no caller a Mac has. Both
+        routes were run by themselves, the build before the range against
+        this one (the harness got a switch for the encoder and one for the
+        profile).
+      - **`prores_ks`** (an X6 clip, 4096 × 2048, 20 frames). At HQ the
+        two builds' video packets have the same lengths and differ in
+        bytes 22 to 24 alone, the three colours of the frame header
+        (2-2-2 before, 1-1-1 now); the `colr` box is there (nclc 1-1-1);
+        the decoded pictures and the sound packets are the same. Asked
+        for Standard, the build before wrote `apch`, the 72.8 MB of its
+        HQ file; this one writes `apcn`, 49.2 MB. The six profiles now:
+        `apco` 15.3 MB, `apcs` 34.8, `apcn` 49.2, `apch` 72.8, all 4:2:2;
+        `ap4h` 105.7 and `ap4x` 138.6, 4:4:4. Each states Rec.709 in the
+        box and in every frame and decodes end to end.
+      - **`prores_videotoolbox` from a readback** (an example written for
+        this: three frames of noise handed over as RGB48, each profile).
+        The build before wrote no `colr` box and 2-2-6 in every frame's
+        header (primaries and transfer unspecified, the matrix of
+        Rec.601); this one writes the box and 1-1-1. The packets are the
+        same bytes otherwise and decode to the same pictures. Each
+        profile comes out under its own four letters in both builds:
+        this encoder does go by the context's field.
+      - **The surface route, which is what a Mac's ProRes export is.**
+        The same file byte for byte from both builds at Standard, HQ and
+        4444. Each of the six profiles comes out as itself from the
+        hardware encoder (that clip) and from VideoToolbox's software
+        encoder (three frames of 13120 × 6560), and the box and every
+        frame say Rec.709. On this route the profile picked was always
+        the profile written.
+      - **Everything else.** Nine two-second exports with both builds (an
+        X6 clip, a `.360` clip and a raw take; VideoToolbox HEVC, ProRes
+        and libx265; one-pass and two-pass): the same sound packets, order
+        of packets and decoded pictures in every pair. The ProRes and
+        libx265 files are the same bytes; the hardware HEVC files differ
+        in the one byte two runs of one build differ in. The six stored
+        export lists (26, 8, 31, 20, 19 and 46 lines): every line the
+        checksum it had. The preview lists were not run: the range has no
+        line a preview reaches.
+      - Not looked at: the app's window (not started for this).
+    - **WHAT A LARGE FRAME DID BEFORE THIS ITEM, BY SOURCE (2026-12-01,
+      Mac).** Found while checking the range above; the item and the
+      changelog had it as slow for every clip. A ProRes export of
+      13120 × 6560 at Standard (the `.360` clip: 11600 × 5800 at HQ),
+      three to six frames, the commit before this item (`ea2bb64`)
+      against the head:
+      - An X6 clip, an Osmo clip, a QooCam clip, a side-by-side file
+        and a `.360` clip: BEFORE, the export stopped
+        with an error and no file ("open prores_videotoolbox
+        (zero-copy)", the `-12903` of the hardware engine). These go
+        through `open_zero_copy_sink` and the cube-map export, which
+        open the surface encoder and have no other encoder to fall to.
+        NOW each exports through VideoToolbox's software encoder.
+      - A raw take and a Blackmagic RAW clip (`open_portable_sink`):
+        BEFORE, `prores_ks` on the readback path, and its file was
+        `apch` with no colours stated though Standard was asked (what
+        the bullet above finds in that encoder's route). NOW `apcn`
+        from VideoToolbox's software encoder, Rec.709 stated.
+      - 2.6.0 itself was not run. Its source opens the encoder in the
+        same three places the same way (`allow_sw=0`, the one fallback
+        in the portable sink), so this is read as what 2.6.0 does.
+      - The changelog's section says so now. The info line of the
+        zero-copy sink called a ProRes run "ProRes-VT (HW)" also when
+        the software encoder took the frames: the "(HW)" is gone.
+    - **Seen on the way, not changed (2026-12-01).** A Mac's 4444 and
+      4444 XQ files come from the same 4:2:2 surfaces as the other four
+      profiles (`FrameSink::WideSurface { p210 }` for every ProRes run).
+      VideoToolbox writes 4:4:4 frames from them, and an alpha channel
+      of 16 bits in every frame (the header's alpha byte says 2;
+      `prores_ks` writes none). So on a Mac the two 4444 profiles hold
+      the colour resolution of 4:2:2, where a Windows export holds 4:4:4
+      since the range above.
 
 27. **2.5.5 release (2026-11-07, Mac) — PUBLISHED: tag `v2.5.5` @ `90f11b7`
    (`gh release edit v2.5.5 --draft=false --latest`; assets = DMG + mac app
