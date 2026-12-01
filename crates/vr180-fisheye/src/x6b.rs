@@ -829,9 +829,14 @@ impl RecordedCircle {
     /// `None` where it states none, says it is off, or states one that
     /// cannot be gone by (no radius, not a centre for each channel, a value
     /// no sample can have).
+    ///
+    /// A record that does not say whether it is on is on: some takes state
+    /// the circle with no `enabled` beside it, and their frames hold the
+    /// one value outside it all the same.
     fn of_clip(clip: &serde_json::Value, layout: Layout) -> Option<Self> {
         let mask = clip.get("image_circle_mask")?;
-        if layout.channels() != 2 || mask.get("enabled").and_then(|v| v.as_bool()) != Some(true) {
+        let on = mask.get("enabled").map_or(true, |v| v.as_bool() == Some(true));
+        if layout.channels() != 2 || !on {
             return None;
         }
         let radius = mask.get("radius_px").and_then(|v| v.as_f64()).filter(|r| r.is_finite() && *r > 0.0)?;
@@ -3720,7 +3725,8 @@ mod tests {
     }
 
     /// The circle a take says the camera blackened its frames outside of:
-    /// read where it is stated whole and on, each centre with its channel.
+    /// read where it is stated whole and not off, each centre with its
+    /// channel.
     #[test]
     fn the_circle_a_take_states_is_read() {
         let clip = |mask: &str| -> serde_json::Value {
@@ -3739,9 +3745,13 @@ mod tests {
         let swapped = of(&whole.replace(r#"["CAM0","CAM1"]"#, r#"["CAM1","CAM0"]"#)).unwrap();
         assert_eq!(swapped.centers, [[1916.5, 1920.0], [1911.5, 1923.25]]);
         assert_eq!(of(&whole.replace(r#","eyes":["CAM0","CAM1"]"#, "")).unwrap().centers, circle.centers);
-        // Off, or not whole: none.
+        // A record that does not say whether it is on: on.
+        assert_eq!(of(&whole.replace("\"enabled\":true,", "")), Some(circle));
+        // Off, said in a way that is no yes, or not whole: none.
         for broken in [
             whole.replace("\"enabled\":true", "\"enabled\":false"),
+            whole.replace("\"enabled\":true", "\"enabled\":null"),
+            whole.replace("\"enabled\":true", "\"enabled\":\"true\""),
             whole.replace("\"radius_px\":2009", "\"radius_px\":0"),
             whole.replace("[[1911.5,1923.25],[1916.5,1920.0]]", "[[1911.5,1923.25]]"),
             whole.replace(r#"["CAM0","CAM1"]"#, r#"["CAM0","CAM0"]"#),
