@@ -96,6 +96,8 @@ struct ApplyParams {
     stage: [f32; 4],
     floors: [f32; 4],
     keyed: [f32; 4],
+    /// The white balance's rows (xyz).
+    balance: [[f32; 4]; 3],
 }
 
 #[repr(C)]
@@ -624,6 +626,7 @@ impl Device {
             stage: [out_lo, stage_last / -out_lo, stage_last, 2f32.powf(out_lo)],
             floors: [k.whites.floor, k.blacks.floor, k.contrast.floor, (k.encode.len() - 1) as f32],
             keyed: [if k.whites.keyed { 1.0 } else { 0.0 }, if k.blacks.keyed { 1.0 } else { 0.0 }, k.below, 0.0],
+            balance: k.balance.map(|row| [row[0], row[1], row[2], 0.0]),
         });
         let (whites, blacks, contrast, encode) = (
             self.curve_buffer("tone_whites", &k.whites.change),
@@ -779,6 +782,10 @@ mod tests {
                 ToneSettings { blacks: -60.0, exposure: 0.5, ..none },
                 ToneSettings { contrast: 70.0, ..none },
                 ToneSettings { contrast: -50.0, whites: 30.0, blacks: -20.0, exposure: -0.4, ..none },
+                // The white balance, alone and with what follows it.
+                ToneSettings { temperature: 60.0, ..none },
+                ToneSettings { temperature: -45.0, tint: 30.0, exposure: 0.3, ..none },
+                ToneSettings { tint: -70.0, contrast: 30.0, whites: -20.0, ..none },
             ] {
                 let plan = ColorStackPlan {
                     tone: Some(stage(settings, light)),
@@ -809,7 +816,8 @@ mod tests {
                         worst = worst.max(d);
                         sum += d as f64;
                     }
-                    moved += ((g[1] as f32 / 65535.0 - codes[1]).abs() > 0.004) as usize;
+                    // (Any channel: a change of white hardly moves the green.)
+                    moved += (0..3).any(|ch| (g[ch] as f32 / 65535.0 - codes[ch]).abs() > 0.004) as usize;
                     assert_eq!(g[3], c[3], "alpha is carried");
                 }
                 let mean = sum / (3 * w * h) as f64;

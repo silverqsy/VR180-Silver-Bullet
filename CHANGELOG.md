@@ -259,6 +259,32 @@ picture, the order of the eyes and the stabilization were right with the
   The side by side view was not affected, nor the DNG a raw clip's
   snapshot writes beside the picture.
 
+### White balance in linear light
+
+- **Temperature and Tint act on the light, ahead of the LUT.** For every
+  clip that is not raw, the White balance of the Color panel now stands
+  above Tone and is made where the tone controls are made: the clip's
+  codes are turned into light, the white the picture is balanced for is
+  moved, and the LUT renders what comes of it. Temperature is counted in
+  mireds, the steps in which a kelvin scale is even to the eye, warmer
+  above zero; Tint in a raw converter's units, toward magenta above
+  zero. Each runs from −100 to 100 and is a change from the white the
+  clip has: a clip that is not raw does not say what white it was
+  balanced for. The light is adapted from the new white the way a raw
+  development adapts a frame, and a grey keeps its luminance. For an
+  Insta360 I-Log clip that light is the scene's, so a change of white
+  goes through the LUT's shoulder with the rest of the picture. On a
+  daylight clip at −40 and +40: a grey dashboard goes from a red to blue
+  of 0.88 to 0.67 and 1.14, and a sky the LUT shows just under white
+  stays just under white (0.975 and 1.03).
+- **The two sliders this takes the place of** multiplied red and blue in
+  the picture after the LUT. What the LUT had brought up to white took
+  the colour whole and was cut off at the top: the same sky at −0.3 and
+  +0.3 came to a red to blue of 0.88 and 1.14, with a channel at the
+  limit over 1 to 1.5 % of the frame. A grade that holds a value in one
+  of them keeps it, and shows the two as "(earlier)" until its colour
+  section is reset. Saturation is where it was.
+
 ### Opening clips: the window does not wait
 
 - **Many clips at once.** Files that are dropped on the window, picked, or

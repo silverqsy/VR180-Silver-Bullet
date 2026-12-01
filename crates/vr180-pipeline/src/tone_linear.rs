@@ -10,13 +10,26 @@
 //! LINEAR LIGHT, made ahead of that rendering:
 //!
 //! ```text
-//! codes → light → × exposure → Shadows / Highlights (a gain that follows
-//!   the picture's base) → Whites → Blacks → Contrast → codes
+//! codes → light → white balance → × exposure → Shadows / Highlights (a
+//!   gain that follows the picture's base) → Whites → Blacks → Contrast
+//!   → codes
 //! ```
 //!
 //! so a highlight the LUT pressed against white comes back from what the
 //! file holds when it is pulled down, and the LUT then renders it where it
 //! has room.
+//!
+//! **White balance** is the first thing done to the light, as in a raw
+//! development: the white the picture is balanced for is moved, and the
+//! light is adapted from the new white to the one its codes have
+//! ([`balance_matrix`]). A clip that is not raw does not say what white it
+//! was balanced for, only that its codes call D65 white, so the two
+//! controls are changes from there: Temperature in mireds toward a higher
+//! colour temperature (a warmer picture), Tint in a raw converter's units
+//! toward magenta. Made in light and ahead of the LUT, a change of white
+//! goes through the LUT's shoulder like the rest of the picture; made on
+//! the codes after it, it tinted what the LUT had already brought to white
+//! and was cut off there.
 //!
 //! **Which light.** Where the camera's log curve is known
 //! ([`ToneLight::Scene`]) the codes are decoded with it: the light is the
@@ -64,6 +77,12 @@ pub struct ToneSettings {
     pub shadows: f32,
     pub whites: f32,
     pub blacks: f32,
+    /// White balance, as changes from the white the clip's codes have
+    /// ([`balance_matrix`]): mireds toward a higher colour temperature (a
+    /// warmer picture), and a raw converter's tint units toward magenta.
+    /// −100..100 each.
+    pub temperature: f32,
+    pub tint: f32,
 }
 
 impl ToneSettings {
@@ -92,6 +111,48 @@ pub enum ToneLight {
     /// The light the picture shows: the code through the rendering's
     /// neutral curve, decoded as sRGB.
     Shown,
+}
+
+/// The white balance of a clip that is not raw: the matrix its light goes
+/// through, first of all.
+///
+/// The white the picture is balanced for is `temperature` mireds further
+/// toward a higher colour temperature than the white its codes have (D65),
+/// and `tint` units further toward magenta
+/// ([`crate::raw_color::xy_from_temperature`]: the numbers a raw
+/// development's white balance has, the same isotherms). The
+/// light is adapted from that white to the codes' own, as a raw development
+/// adapts a frame from its white to its working space's
+/// ([`crate::raw_color::adapt`]), in the primaries of the light: Rec.2020
+/// for the scene light of an I-Log clip (the one log curve the stage knows,
+/// and those are its primaries), Rec.709 for the light a picture shows. A
+/// grey keeps its luminance: only its colour moves.
+///
+/// With both at zero: the identity, exactly.
+pub fn balance_matrix(light: ToneLight, temperature: f32, tint: f32) -> [[f32; 3]; 3] {
+    use crate::raw_color::{adapt, apply, invert, mul, rgb_to_xyz, temperature_from_xy, xy_from_temperature, Xy, REC2020_PRIMARIES, REC709_PRIMARIES};
+    if temperature == 0.0 && tint == 0.0 {
+        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    }
+    let (own_kelvin, own_tint) = temperature_from_xy(Xy::D65);
+    let own = xy_from_temperature(own_kelvin, own_tint);
+    // The isotherms run from no mireds at all (a temperature without end)
+    // to 600.
+    let mired = (1.0e6 / own_kelvin - temperature as f64).clamp(1.0, 600.0);
+    let balanced_for = xy_from_temperature(1.0e6 / mired, own_tint + tint as f64);
+    let to_xyz = rgb_to_xyz(
+        match light {
+            ToneLight::Scene(_) => REC2020_PRIMARIES,
+            ToneLight::Shown => REC709_PRIMARIES,
+        },
+        Xy::D65,
+    );
+    let from_xyz = invert(&to_xyz).expect("a colour space's matrix is regular");
+    let m = mul(&from_xyz, &mul(&adapt(balanced_for, own), &to_xyz));
+    // A grey keeps the luminance the stage counts it as having.
+    let grey = apply(&m, [1.0, 1.0, 1.0]);
+    let luminance: f64 = (0..3).map(|i| LUMA[i] as f64 * grey[i]).sum();
+    m.map(|row| row.map(|v| (v / luminance) as f32))
 }
 
 /// The stage of a colour stack.
@@ -324,6 +385,9 @@ impl LightMap {
 pub struct ToneConstants {
     /// Light over the code: [`CODE_SAMPLES`] equally spaced codes.
     pub decode: CurveSamples,
+    /// The white balance: what a pixel's light goes through first
+    /// ([`balance_matrix`]; rows of red, green, blue).
+    pub balance: [[f32; 3]; 3],
     /// The exposure, as a factor of light.
     pub gain: f32,
     /// Shadows / Highlights: log₂ gain over the base level, before the
@@ -498,6 +562,7 @@ impl LinearTone {
         let (blacks_fn, contrast_fn) = (table_map(&blacks_map), table_map(&contrast_map));
         ToneConstants {
             decode: tables.decode.clone(),
+            balance: balance_matrix(self.light, s.temperature, s.tint),
             gain: gain as f32,
             local: local.map(Into::into),
             // Where they take contrast out (Whites below zero, Blacks
@@ -530,8 +595,15 @@ impl ToneConstants {
         sample_curve(&self.encode, q * (self.encode.len() - 1) as f32)
     }
 
+    /// A pixel's light through the white balance.
+    pub fn balanced(&self, light: [f32; 3]) -> [f32; 3] {
+        self.balance.map(|row| row[0] * light[0] + row[1] * light[1] + row[2] * light[2])
+    }
+
     /// The luminance the base is taken from: of the pixel's light at the
-    /// frame's exposure (a channel below no light counts as none).
+    /// frame's exposure (a channel below no light counts as none). As the
+    /// frame was measured: before the white balance, which leaves a grey's
+    /// luminance where it was and moves a colour's by little.
     pub fn base_luminance(&self, codes: [f32; 3]) -> f32 {
         let lit = codes.map(|c| (self.light(c) * self.gain).max(0.0));
         (lit[0] * LUMA[0] + lit[1] * LUMA[1] + lit[2] * LUMA[2]).max(crate::raw_tone::BASE_FLOOR)
@@ -559,7 +631,7 @@ impl ToneConstants {
     /// computes the same.
     pub fn apply_gained(&self, codes: [f32; 3], stops: f32) -> [f32; 3] {
         // A channel may be below no light: a code under the curve's black.
-        let lit = codes.map(|c| self.light(c) * self.gain);
+        let lit = self.balanced(codes.map(|c| self.light(c))).map(|v| v * self.gain);
         let luminance = lit[0] * LUMA[0] + lit[1] * LUMA[1] + lit[2] * LUMA[2];
         // Shadows / Highlights: the gain, limited by the room the pixel
         // has below white.
@@ -773,7 +845,7 @@ mod tests {
             let (lo, hi) = (shown.code_of(0.2) as f32, shown.code_of(0.8) as f32);
             assert!(shown.at(grey(&k, lo) as f64) < 0.2 && shown.at(grey(&k, hi) as f64) > 0.8, "{light:?}");
             // A grey ramp stays in order under all of them at once.
-            let k = tone(ToneSettings { exposure: 0.4, contrast: 40.0, highlights: -70.0, shadows: 60.0, whites: 30.0, blacks: -25.0 }, light)
+            let k = tone(ToneSettings { exposure: 0.4, contrast: 40.0, highlights: -70.0, shadows: 60.0, whites: 30.0, blacks: -25.0, temperature: 30.0, tint: -20.0 }, light)
                 .constants_for(&stats, &shown, None);
             let mut last = -1.0;
             for i in 0..=400 {
@@ -869,5 +941,94 @@ mod tests {
         }
         // The exposure taken out for a clip shot bright counts as a change.
         assert!(!LinearTone { pre_stops: -1.0, ..tone(none, ToneLight::Scene(ILOG)) }.is_identity());
+        // The white balance is a change, and one that needs no frame.
+        for s in [ToneSettings { temperature: 10.0, ..none }, ToneSettings { tint: -10.0, ..none }] {
+            assert!(!s.is_identity() && !s.needs_stats() && !s.is_local(), "{s:?}");
+        }
+    }
+
+    /// The white balance: nothing at zero; a grey keeps its luminance and
+    /// takes the colour asked for, by more for more; and the white the
+    /// picture is balanced for is the one that comes out without a colour.
+    #[test]
+    fn the_white_balance_moves_the_white_and_keeps_a_greys_luminance() {
+        use crate::raw_color::{apply, invert, rgb_to_xyz, temperature_from_xy, xy_from_temperature, Xy, REC2020_PRIMARIES, REC709_PRIMARIES};
+        let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        for (light, primaries) in [(ToneLight::Scene(ILOG), REC2020_PRIMARIES), (ToneLight::Shown, REC709_PRIMARIES)] {
+            assert_eq!(balance_matrix(light, 0.0, 0.0), identity);
+            // What a grey becomes.
+            let grey = |temperature: f32, tint: f32| balance_matrix(light, temperature, tint).map(|row| row[0] + row[1] + row[2]);
+            for (temperature, tint) in [(30.0, 0.0), (-30.0, 0.0), (100.0, 0.0), (-100.0, 0.0), (0.0, 40.0), (0.0, -40.0), (60.0, -25.0), (-100.0, 100.0)] {
+                let g = grey(temperature, tint);
+                let luminance = g[0] * LUMA[0] + g[1] * LUMA[1] + g[2] * LUMA[2];
+                assert!((luminance - 1.0).abs() < 1e-5, "{light:?} {temperature} {tint}: {g:?}");
+            }
+            // Warmer: more red and less blue, by more for more. Cooler: the other way.
+            let (warm, warmer, cool) = (grey(30.0, 0.0), grey(60.0, 0.0), grey(-30.0, 0.0));
+            assert!(warm[0] > 1.01 && warm[2] < 0.9 && warmer[0] > warm[0] && warmer[2] < warm[2], "{light:?}: {warm:?} {warmer:?}");
+            assert!(cool[0] < 0.99 && cool[2] > 1.1, "{light:?}: {cool:?}");
+            // Toward magenta: green falls against red and blue. Toward green: it rises.
+            let (magenta, green) = (grey(0.0, 40.0), grey(0.0, -40.0));
+            assert!(magenta[1] < 0.98 && magenta[0] > 1.02 && magenta[2] > 1.02, "{light:?}: {magenta:?}");
+            assert!(green[1] > 1.02 && green[0] < 0.98 && green[2] < 0.98, "{light:?}: {green:?}");
+            // The white the picture is balanced for (a temperature 50 mireds
+            // lower in reciprocal, a tint 20 higher than the codes' white
+            // has) comes out with its three channels alike.
+            let (kelvin, tint) = temperature_from_xy(Xy::D65);
+            let white = xy_from_temperature(1.0e6 / (1.0e6 / kelvin - 50.0), tint + 20.0);
+            let rgb = apply(&invert(&rgb_to_xyz(primaries, Xy::D65)).unwrap(), white.to_xyz());
+            let m = balance_matrix(light, 50.0, 20.0);
+            let out: Vec<f64> = m.iter().map(|row| (0..3).map(|i| row[i] as f64 * rgb[i]).sum()).collect();
+            assert!((out[0] / out[1] - 1.0).abs() < 1e-4 && (out[2] / out[1] - 1.0).abs() < 1e-4, "{light:?}: {rgb:?} -> {out:?}");
+            assert!((rgb[2] / rgb[0] - 1.0).abs() > 0.2, "that white is far from the codes' own: {rgb:?}");
+        }
+        // The same change of white is a smaller change of the numbers in
+        // the wider primaries.
+        let red = |light| { let m = balance_matrix(light, 50.0, 0.0); m[0][0] + m[0][1] + m[0][2] };
+        assert!(red(ToneLight::Shown) > red(ToneLight::Scene(ILOG)) + 0.03);
+    }
+
+    /// The stage with the white balance alone: the change is one of the
+    /// light (the same factors for a dark grey and a bright one, whatever
+    /// the curve its codes follow), and a clip with nothing moved has the
+    /// identity in its constants.
+    #[test]
+    fn the_stage_balances_the_light_of_the_codes() {
+        let stats = FrameStats::unknown();
+        let shown = log_lut();
+        let m = balance_matrix(ToneLight::Scene(ILOG), 40.0, -15.0);
+        let k = tone(ToneSettings { temperature: 40.0, tint: -15.0, ..Default::default() }, ToneLight::Scene(ILOG))
+            .constants_for(&stats, &shown, None);
+        assert_eq!(k.balance, m);
+        for code in [0.2f32, 0.42, 0.6, 0.75] {
+            let out = k.apply_gained([code; 3], 0.0);
+            let light = ILOG.decode(code as f64);
+            for channel in 0..3 {
+                let want = ILOG.encode(light * (m[channel][0] + m[channel][1] + m[channel][2]) as f64);
+                assert!((out[channel] as f64 - want).abs() < 2e-4, "code {code}, channel {channel}: {} for {want}", out[channel]);
+            }
+            // Warmer and toward green: red above blue, and all of it moved.
+            assert!(out[0] > out[2] + 0.01 && (out[0] - code).abs() > 0.002, "{code}: {out:?}");
+        }
+        // A colour: the matrix of its light, channel by channel.
+        let codes = [0.55f32, 0.40, 0.30];
+        let light = codes.map(|c| ILOG.decode(c as f64));
+        let out = k.apply_gained(codes, 0.0);
+        for channel in 0..3 {
+            let lit: f64 = (0..3).map(|i| m[channel][i] as f64 * light[i]).sum();
+            assert!((out[channel] as f64 - ILOG.encode(lit)).abs() < 2e-4, "channel {channel}: {} for {}", out[channel], ILOG.encode(lit));
+        }
+        // With the exposure: the two multiply.
+        let both = tone(ToneSettings { temperature: 40.0, tint: -15.0, exposure: 1.0, ..Default::default() }, ToneLight::Scene(ILOG))
+            .constants_for(&stats, &shown, None);
+        let (plain, exposed) = (k.apply_gained([0.42; 3], 0.0), both.apply_gained([0.42; 3], 0.0));
+        for channel in 0..3 {
+            let want = ILOG.expose(plain[channel] as f64, 1.0);
+            assert!((exposed[channel] as f64 - want).abs() < 3e-4, "channel {channel}: {} for {want}", exposed[channel]);
+        }
+        // Nothing moved: the identity, and a pixel as it was.
+        let none = tone(ToneSettings { exposure: 0.5, ..Default::default() }, ToneLight::Shown).constants_for(&stats, &Shown::identity(), None);
+        assert_eq!(none.balance, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        assert_eq!(none.balanced([0.3, 0.5, 0.7]), [0.3, 0.5, 0.7]);
     }
 }

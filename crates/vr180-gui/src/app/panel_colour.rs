@@ -154,7 +154,7 @@ impl App {
             // Highlights above took their place: offered while a grade
             // still holds a value in one (and until the section is reset,
             // so a slider does not go while it is being moved through 0).
-            let zones_id = egui::Id::new(("cdl_zones_shown", loaded));
+            let zones_id = egui::Id::new(("cdl_zones_shown", loaded.clone()));
             let zones = s.shadow != 0.0 || s.highlight != 0.0
                 || ui.data(|d| d.get_temp::<bool>(zones_id)).unwrap_or(false);
             if zones {
@@ -175,17 +175,34 @@ impl App {
 
             ui.separator();
 
-            // White balance + saturation.
-            ui.label(RichText::new(tr("White balance")).strong());
-            ui.add(egui::Slider::new(&mut s.temperature, -1.0..=1.0)
-                .text(tr("Temperature")).fixed_decimals(2));
-            ui.add(egui::Slider::new(&mut s.tint, -1.0..=1.0)
-                .text(tr("Tint")).fixed_decimals(2));
+            // Saturation, and the temperature and tint this section has
+            // always had: all three on the picture after the LUT. Where the
+            // white balance in linear light is offered above, those two are
+            // shown only while a grade still holds a value in one (and
+            // until the section is reset), as the two zone controls are.
+            let linear_balance = !is_raw && !dng_mode;
+            let earlier_id = egui::Id::new(("colour_balance_shown", loaded));
+            let earlier = linear_balance
+                && (s.temperature != 0.0 || s.tint != 0.0 || ui.data(|d| d.get_temp::<bool>(earlier_id)).unwrap_or(false));
+            if !linear_balance || earlier {
+                ui.label(RichText::new(tr(if earlier { "White balance (earlier)" } else { "White balance" })).strong());
+                ui.add(egui::Slider::new(&mut s.temperature, -1.0..=1.0)
+                    .text(tr(if earlier { "Temperature (earlier)" } else { "Temperature" })).fixed_decimals(2));
+                ui.add(egui::Slider::new(&mut s.tint, -1.0..=1.0)
+                    .text(tr(if earlier { "Tint (earlier)" } else { "Tint" })).fixed_decimals(2));
+            }
+            if earlier {
+                ui.label(RichText::new(tr(
+                    "From a grade made before the white balance above existed. They work on the picture after the LUT; the two above work in linear light, ahead of it. Reset takes them away."
+                )).small().color(Color32::GRAY));
+            }
             ui.add(egui::Slider::new(&mut s.saturation, 0.0..=2.0)
                 .text(tr("Saturation")).fixed_decimals(2));
-            if ui.button(tr("Reset color")).clicked() {
+            let reset = ui.button(tr("Reset color")).clicked();
+            if reset {
                 s.temperature = 0.0; s.tint = 0.0; s.saturation = 1.0;
             }
+            ui.data_mut(|d| d.insert_temp(earlier_id, earlier && !reset));
         }
 
         if !single_eye {
@@ -452,6 +469,19 @@ impl App {
 /// its development, each a change of exposure in linear light ahead of the
 /// LUT (`vr180_pipeline::tone_linear`).
 pub(super) fn draw_tone_section(ui: &mut egui::Ui, tone: &mut vr180_pipeline::tone_linear::ToneSettings) {
+    // The white balance: the first thing done to the light, as in a raw
+    // development. A clip that is not raw does not say what white it was
+    // balanced for, so the two are changes from the white it has.
+    ui.label(RichText::new(tr("White balance")).strong());
+    ui.add(egui::Slider::new(&mut tone.temperature, -100.0..=100.0).text(tr("Temperature")).fixed_decimals(0))
+        .on_hover_text(tr("Warmer above zero, cooler below: the white the picture is balanced for is moved along the colour temperatures, in the steps a raw converter's kelvin scale is even in (mireds). A change of the light itself, ahead of the LUT."));
+    ui.add(egui::Slider::new(&mut tone.tint, -100.0..=100.0).text(tr("Tint")).fixed_decimals(0))
+        .on_hover_text(tr("Toward magenta above zero, toward green below, in a raw converter's tint units. A change of the light itself, ahead of the LUT."));
+    if ui.button(tr("Reset white balance")).clicked() {
+        tone.temperature = 0.0;
+        tone.tint = 0.0;
+    }
+    ui.separator();
     ui.label(RichText::new(tr("Tone")).strong());
     ui.add(egui::Slider::new(&mut tone.exposure, -5.0..=5.0).text(tr("Exposure")).fixed_decimals(2))
         .on_hover_text(tr("In stops, as a change of the light itself: ahead of the LUT, so what the LUT presses against white or black is still there to bring back."));
@@ -464,7 +494,8 @@ pub(super) fn draw_tone_section(ui: &mut egui::Ui, tone: &mut vr180_pipeline::to
     amount(ui, &mut tone.whites, "Whites", "Moves the brightest levels: where white sits.");
     amount(ui, &mut tone.blacks, "Blacks", "Moves the darkest levels: where black sits.");
     if ui.button(tr("Reset tone")).clicked() {
-        *tone = Default::default();
+        // The six of this section: the white balance has its own reset.
+        *tone = vr180_pipeline::tone_linear::ToneSettings { temperature: tone.temperature, tint: tone.tint, ..Default::default() };
     }
     ui.label(RichText::new(tr(
         "Changes of exposure in linear light, made ahead of Lift / Gamma / Gain and the LUT. They go by the levels of the whole clip, so a control does the same to every frame of it."

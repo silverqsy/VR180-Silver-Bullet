@@ -146,6 +146,19 @@ pub fn prophoto_luma() -> [f64; 3] {
     prophoto_to_xyz()[1]
 }
 
+/// The red, green and blue of Rec.709 (and sRGB), and of Rec.2020.
+pub const REC709_PRIMARIES: [Xy; 3] = [Xy { x: 0.64, y: 0.33 }, Xy { x: 0.30, y: 0.60 }, Xy { x: 0.15, y: 0.06 }];
+pub const REC2020_PRIMARIES: [Xy; 3] = [Xy { x: 0.708, y: 0.292 }, Xy { x: 0.170, y: 0.797 }, Xy { x: 0.131, y: 0.046 }];
+
+/// A linear RGB space → XYZ under the space's own white: its three
+/// primaries, each scaled so that (1, 1, 1) is `white` at Y = 1.
+pub fn rgb_to_xyz(primaries: [Xy; 3], white: Xy) -> M3 {
+    let p = primaries.map(|c| c.to_xyz());
+    let columns: M3 = [0, 1, 2].map(|row| [p[0][row], p[1][row], p[2][row]]);
+    let each = apply(&invert(&columns).expect("three primaries that are not in a line"), white.to_xyz());
+    columns.map(|row| [row[0] * each[0], row[1] * each[1], row[2] * each[2]])
+}
+
 // ── Temperature and tint ───────────────────────────────────────────────
 
 /// One tint unit is this distance in CIE 1960 `uv`, away from green.

@@ -310,6 +310,16 @@ pub(super) fn tr_zh(en: &'static str) -> &'static str {
         "Changes of exposure in linear light, made ahead of Lift / Gamma / Gain and the LUT. They go by the levels of the whole clip, so a control does the same to every frame of it."
             => "都是线性光里的曝光变化，在 Lift / Gamma / Gain 和 LUT 之前进行。依据的是整段素材的亮度分布，所以同一个设置对每一帧的作用相同。",
         "White balance" => "白平衡",
+        "Warmer above zero, cooler below: the white the picture is balanced for is moved along the colour temperatures, in the steps a raw converter's kelvin scale is even in (mireds). A change of the light itself, ahead of the LUT."
+            => "大于零偏暖，小于零偏冷：沿色温方向移动画面所依据的白点，步长是 raw 转换器的开尔文刻度上感觉均匀的单位（微倒度）。直接改变光本身，在 LUT 之前进行。",
+        "Toward magenta above zero, toward green below, in a raw converter's tint units. A change of the light itself, ahead of the LUT."
+            => "大于零偏洋红，小于零偏绿，单位与 raw 转换器的色调相同。直接改变光本身，在 LUT 之前进行。",
+        "Reset white balance" => "重置白平衡",
+        "White balance (earlier)" => "白平衡（旧）",
+        "Temperature (earlier)" => "色温（旧）",
+        "Tint (earlier)" => "色调（旧）",
+        "From a grade made before the white balance above existed. They work on the picture after the LUT; the two above work in linear light, ahead of it. Reset takes them away."
+            => "来自上方“白平衡”出现之前做的调色。它们作用在 LUT 之后的画面上，上方的两个在 LUT 之前的线性光里工作。按重置即可去掉。",
         "Lift" => "提升",
         "Gamma" => "伽马",
         "Gain" => "增益",

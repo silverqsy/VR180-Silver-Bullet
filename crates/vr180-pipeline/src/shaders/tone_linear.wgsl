@@ -1,7 +1,8 @@
 // Tone controls in linear light for a picture that arrives as code values:
 // the GPU twin of `tone_linear::ToneConstants::apply`.
 //
-//   codes → light (the `decode` table), × the exposure
+//   codes → light (the `decode` table) → the white balance (a matrix of
+//     the light), × the exposure
 //   → Shadows / Highlights: the gain of the pixel's base (`tone_gain.wgsl`),
 //     smoothed: the mean over the cells it lies between (`gain_cells.wgsl`),
 //     held between zero and the pixel's own gain lightly smoothed
@@ -56,6 +57,11 @@ struct Params {
     // x, y = 1 when Whites, Blacks are a gain keyed to the luminance;
     // z = codes to a unit of light below none
     keyed: vec4<f32>,
+    // The white balance: the rows (xyz) of what a pixel's light goes
+    // through first
+    balance_r: vec4<f32>,
+    balance_g: vec4<f32>,
+    balance_b: vec4<f32>,
 }
 @group(0) @binding(2) var<uniform> p: Params;
 @group(0) @binding(3) var<storage, read> decode: array<f32>;
@@ -163,7 +169,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= size.x || gid.y >= size.y) { return; }
     let at = vec2<i32>(i32(gid.x), i32(gid.y));
     let texel = textureLoad(src, at, 0);
-    let lit = vec3<f32>(light1(texel.r), light1(texel.g), light1(texel.b)) * p.light.y;
+    // The light of the codes, through the white balance, at the exposure.
+    let own = vec3<f32>(light1(texel.r), light1(texel.g), light1(texel.b));
+    let lit = vec3<f32>(dot(p.balance_r.xyz, own), dot(p.balance_g.xyz, own), dot(p.balance_b.xyz, own)) * p.light.y;
 
     let luminance = dot(p.luma.xyz, lit);
     // The room below white limits a gain above zero.
