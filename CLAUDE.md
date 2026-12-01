@@ -7033,10 +7033,14 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       the four views, of two eyes and of a single-eye source, has the
       size the rule gives. Tests braw 6, core 63, fisheye 93, gui 95,
       pipeline 332.
-    - **Not done.** Not seen in the window: the app was running from the
-      build before, and a rebuild waits for it to be closed. A `.360`
-      clip's snapshot was not tried by itself: its still is composed by
-      the same function and known by the same rule.
+    - **In the app** (the release build with the fix, the same day; read
+      from the app's log): a snapshot in the Single eye view was written
+      a quarter of a second after its frame's decode, 4096 × 4096, the
+      export's eye size; one in the side by side view, 8192 × 4096.
+      Neither fell back to the preview.
+    - **Not done.** A `.360` clip's snapshot was not tried by itself: its
+      still is composed by the same function and known by the same rule.
+      The Anaglyph and the overlay view were tried in the GPU test alone.
     - **WINDOWS.** Shared code, nothing gated: `app/snapshot.rs`, and one
       method on `decoder::PreviewMode`. Not compiled there.
 
