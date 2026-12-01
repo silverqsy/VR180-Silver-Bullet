@@ -7080,16 +7080,20 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       states none, so a kelvin figure would be made up. An X6 clip's
       trailer has a log of the camera's exposure with a number that
       looks like a colour temperature: not verified, not used.
-    - **The interface.** Color panel: "White balance" (Temperature, Tint,
-      Reset white balance) above "Tone" for every clip that is not raw
-      and not Blackmagic RAW; a still written as a linear DNG has it
-      without Tone. Reset tone leaves the white balance alone. The
-      preview probe's `VR180_PROBE_TONE` takes the two as a seventh and
-      an eighth value.
+    - **The interface.** Color panel: the section "White balance" where
+      it has always been, under Lift / Gamma / Gain: Temperature, Tint
+      (the new two, −100..100), Saturation and Reset color, which resets
+      the three. For every clip that is not raw and not Blackmagic RAW,
+      a still written as a linear DNG included. (It stood above "Tone"
+      for an hour, with a reset of its own; the user: back where it was,
+      not taken out by itself.) Reset tone leaves the white balance
+      alone. The preview probe's `VR180_PROBE_TONE` takes the two as a
+      seventh and an eighth value.
     - **ONE WHITE BALANCE (the user, on seeing it the same day: put it in
       the place of the old one, there are not to be two).** The two
-      sliders there were are gone from the panel, for a raw clip as well
-      (its development has its own); "Reset color" is "Reset saturation".
+      sliders there were are gone, and the new two stand in their place;
+      a raw clip (its development has its own) keeps only the saturation
+      there, with "Reset saturation".
       `Settings::temperature` / `tint` stay as fields to read a grade
       saved before, and nothing sets them. `decoder::balance_carried`
       counts what they hold into the clip's white balance:

@@ -314,7 +314,6 @@ pub(super) fn tr_zh(en: &'static str) -> &'static str {
             => "大于零偏暖，小于零偏冷：沿色温方向移动画面所依据的白点，步长是 raw 转换器的开尔文刻度上感觉均匀的单位（微倒度）。直接改变光本身，在 LUT 之前进行。",
         "Toward magenta above zero, toward green below, in a raw converter's tint units. A change of the light itself, ahead of the LUT."
             => "大于零偏洋红，小于零偏绿，单位与 raw 转换器的色调相同。直接改变光本身，在 LUT 之前进行。",
-        "Reset white balance" => "重置白平衡",
         "Lift" => "提升",
         "Gamma" => "伽马",
         "Gain" => "增益",
@@ -327,6 +326,7 @@ pub(super) fn tr_zh(en: &'static str) -> &'static str {
         "Sharpen" => "锐化",
         "Radius" => "半径",
         "Reset tone" => "重置影调",
+        "Reset color" => "重置色彩",
         "Reset saturation" => "重置饱和度",
         // Blackmagic RAW (the SDK's colour processing)
         "Reset to clip" => "恢复素材原值",

@@ -262,10 +262,10 @@ picture, the order of the eyes and the stabilization were right with the
 ### White balance in linear light
 
 - **Temperature and Tint act on the light, ahead of the LUT.** For every
-  clip that is not raw, the White balance of the Color panel now stands
-  above Tone and is made where the tone controls are made: the clip's
-  codes are turned into light, the white the picture is balanced for is
-  moved, and the LUT renders what comes of it. Temperature is counted in
+  clip that is not raw, the White balance of the Color panel, in the
+  place it has always had, is now made where the tone controls are made:
+  the clip's codes are turned into light, the white the picture is
+  balanced for is moved, and the LUT renders what comes of it. Temperature is counted in
   mireds, the steps in which a kelvin scale is even to the eye, warmer
   above zero; Tint in a raw converter's units, toward magenta above
   zero. Each runs from −100 to 100 and is a change from the white the
@@ -282,16 +282,16 @@ picture, the order of the eyes and the stabilization were right with the
   the LUT had brought up to white took the colour whole and was cut off
   at the top: the same sky at −0.3 and +0.3 came to a red to blue of
   0.88 and 1.14, with a channel at the limit over 1 to 1.5 % of the
-  frame. They are gone from the Color panel, for a raw clip as well,
-  whose development has its own temperature and tint. A grade that was
+  frame. Their place in the Color panel is the new two's; a raw clip,
+  whose development has its own temperature and tint, has only the
+  saturation there. A grade that was
   saved with a value in one has it carried over: into the white balance
   above, or into a raw clip's development, by the amount that moves a
   mid grey as far (0.3 of the old temperature is 27 of the new, 0.3 of
   the old tint 23). Its picture is then close to what it was and not
   the same: what the LUT shows near white is no longer tinted whole. A
   still written as a linear DNG takes this white balance as its neutral,
-  as it took the old one. Saturation is where it was, and its button is
-  now Reset saturation.
+  as it took the old one. Saturation is where it was.
 
 ### Opening clips: the window does not wait
 

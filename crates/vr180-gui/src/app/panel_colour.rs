@@ -138,17 +138,12 @@ impl App {
                 "Blackmagic RAW colour controls need the clip probe's colour block — rebuild the helper (helpers/braw/build_braw.sh)."
             )).small().color(Color32::GRAY));
         } else {
-            // The white balance and the tone controls: changes of the light
-            // itself, made ahead of the LUT. A raw clip has both in its
-            // development above. A linear DNG takes the white balance (as
-            // its neutral) and has no place for the tone controls.
-            if !is_raw {
-                draw_balance_section(ui, &mut s.tone);
+            // The tone controls: changes of exposure in linear light, made
+            // ahead of the LUT. A raw clip has them in its development
+            // above, and a linear DNG has no place for them.
+            if !is_raw && !dng_mode {
+                draw_tone_section(ui, &mut s.tone);
                 ui.separator();
-                if !dng_mode {
-                    draw_tone_section(ui, &mut s.tone);
-                    ui.separator();
-                }
             }
             // CDL: lift / gamma / gain, on the codes ahead of the LUT.
             ui.label(RichText::new(tr("Lift / Gamma / Gain")).strong());
@@ -183,11 +178,26 @@ impl App {
 
             ui.separator();
 
-            // Saturation: on the picture after the LUT.
-            ui.add(egui::Slider::new(&mut s.saturation, 0.0..=2.0)
-                .text(tr("Saturation")).fixed_decimals(2));
-            if ui.button(tr("Reset saturation")).clicked() {
-                s.saturation = 1.0;
+            // White balance + saturation, where the section has always been.
+            // The white balance is the clip's one: a change of the light
+            // itself, made by the tone stage ahead of the LUT (and a linear
+            // DNG's neutral); a raw clip has its own in its development
+            // above, and only the saturation here. Saturation is on the
+            // picture after the LUT.
+            if is_raw {
+                ui.add(egui::Slider::new(&mut s.saturation, 0.0..=2.0)
+                    .text(tr("Saturation")).fixed_decimals(2));
+                if ui.button(tr("Reset saturation")).clicked() {
+                    s.saturation = 1.0;
+                }
+            } else {
+                ui.label(RichText::new(tr("White balance")).strong());
+                draw_balance_sliders(ui, &mut s.tone);
+                ui.add(egui::Slider::new(&mut s.saturation, 0.0..=2.0)
+                    .text(tr("Saturation")).fixed_decimals(2));
+                if ui.button(tr("Reset color")).clicked() {
+                    s.tone.temperature = 0.0; s.tone.tint = 0.0; s.saturation = 1.0;
+                }
             }
         }
 
@@ -437,23 +447,16 @@ impl App {
     }
 }
 
-/// The white balance of a clip that is not raw: the first thing done to its
-/// light, as in a raw development, ahead of the tone controls and the LUT
-/// (`vr180_pipeline::tone_linear::balance_matrix`). The clip's one white
-/// balance.
-pub(super) fn draw_balance_section(ui: &mut egui::Ui, tone: &mut vr180_pipeline::tone_linear::ToneSettings) {
-    // The white balance: the first thing done to the light, as in a raw
-    // development. A clip that is not raw does not say what white it was
-    // balanced for, so the two are changes from the white it has.
-    ui.label(RichText::new(tr("White balance")).strong());
+/// The two white balance sliders of a clip that is not raw: the first thing
+/// done to its light, as in a raw development, ahead of the tone controls
+/// and the LUT (`vr180_pipeline::tone_linear::balance_matrix`). A clip that
+/// is not raw does not say what white it was balanced for, so the two are
+/// changes from the white it has.
+pub(super) fn draw_balance_sliders(ui: &mut egui::Ui, tone: &mut vr180_pipeline::tone_linear::ToneSettings) {
     ui.add(egui::Slider::new(&mut tone.temperature, -100.0..=100.0).text(tr("Temperature")).fixed_decimals(0))
         .on_hover_text(tr("Warmer above zero, cooler below: the white the picture is balanced for is moved along the colour temperatures, in the steps a raw converter's kelvin scale is even in (mireds). A change of the light itself, ahead of the LUT."));
     ui.add(egui::Slider::new(&mut tone.tint, -100.0..=100.0).text(tr("Tint")).fixed_decimals(0))
         .on_hover_text(tr("Toward magenta above zero, toward green below, in a raw converter's tint units. A change of the light itself, ahead of the LUT."));
-    if ui.button(tr("Reset white balance")).clicked() {
-        tone.temperature = 0.0;
-        tone.tint = 0.0;
-    }
 }
 
 /// The tone controls of a clip that is not raw: the six a raw clip has in
@@ -472,7 +475,8 @@ pub(super) fn draw_tone_section(ui: &mut egui::Ui, tone: &mut vr180_pipeline::to
     amount(ui, &mut tone.whites, "Whites", "Moves the brightest levels: where white sits.");
     amount(ui, &mut tone.blacks, "Blacks", "Moves the darkest levels: where black sits.");
     if ui.button(tr("Reset tone")).clicked() {
-        // The six of this section: the white balance has its own reset.
+        // The six of this section: the white balance is reset with the
+        // colour, below.
         *tone = vr180_pipeline::tone_linear::ToneSettings { temperature: tone.temperature, tint: tone.tint, ..Default::default() };
     }
     ui.label(RichText::new(tr(
