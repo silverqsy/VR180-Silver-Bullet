@@ -311,7 +311,8 @@ impl VulkanProResHw {
     }
 
     /// Upload one CPU frame into a pool frame (host→GPU copy), carrying the
-    /// pts. Returns the VULKAN-format frame ready for `send_frame`.
+    /// pts and the colours the frame states. Returns the VULKAN-format frame
+    /// ready for `send_frame`.
     fn upload(&mut self, sw: &ffmpeg::frame::Video) -> Result<ffmpeg::frame::Video> {
         use ffmpeg::ffi::*;
         unsafe {
@@ -326,7 +327,12 @@ impl VulkanProResHw {
                 return Err(Error::Ffmpeg(format!(
                     "av_hwframe_transfer_data (vulkan upload): ret={ret}")));
             }
-            (*hw.as_mut_ptr()).pts = (*sw.as_ptr()).pts;
+            let (to, from) = (hw.as_mut_ptr(), sw.as_ptr());
+            (*to).pts = (*from).pts;
+            (*to).color_range = (*from).color_range;
+            (*to).color_primaries = (*from).color_primaries;
+            (*to).color_trc = (*from).color_trc;
+            (*to).colorspace = (*from).colorspace;
             Ok(hw)
         }
     }
@@ -679,16 +685,18 @@ impl H265Encoder {
             (*raw).gop_size = 60; // ~2s at 30 fps
             // MP4 needs hvc1 codec tag (vs hev1) for QuickTime / Vision Pro.
             (*raw).codec_tag = u32::from_le_bytes(*b"hvc1");
-            // Colorimetry → HEVC VUI + mp4 `colr` atom. Our RGB→YUV (swscale or
-            // the GPU P010 compose) emits video-range Rec.709; without these
-            // tags players guess full-range and lift the blacks (washed-out).
-            // HEVC backends only — ProRes keeps its own colr handling.
-            if !backend.is_prores() {
-                (*raw).color_range     = ffmpeg::ffi::AVColorRange::AVCOL_RANGE_MPEG;
-                (*raw).color_primaries = ffmpeg::ffi::AVColorPrimaries::AVCOL_PRI_BT709;
-                (*raw).color_trc       = ffmpeg::ffi::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
-                (*raw).colorspace      = ffmpeg::ffi::AVColorSpace::AVCOL_SPC_BT709;
-            }
+            // Colorimetry → HEVC VUI + the file's `colr` box. Our RGB→YUV
+            // (swscale or the GPU compose) emits video-range Rec.709; without
+            // these tags players guess full-range and lift the blacks
+            // (washed-out). ProRes too: the muxer writes the `colr` box from
+            // the context, and the three colour bytes of a ProRes frame's own
+            // header come from the frame handed to the encoder
+            // (`stamp_colours`). Without them a ProRes file from here stated
+            // no colours at all: no `colr` box, "unspecified" in every frame.
+            (*raw).color_range     = ffmpeg::ffi::AVColorRange::AVCOL_RANGE_MPEG;
+            (*raw).color_primaries = ffmpeg::ffi::AVColorPrimaries::AVCOL_PRI_BT709;
+            (*raw).color_trc       = ffmpeg::ffi::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
+            (*raw).colorspace      = ffmpeg::ffi::AVColorSpace::AVCOL_SPC_BT709;
             // Global header flag for mp4 / mov muxers.
             if octx.format().flags()
                 .contains(ffmpeg::format::flag::Flags::GLOBAL_HEADER)
@@ -843,7 +851,8 @@ impl H265Encoder {
     /// Send a CPU-side frame to the encoder, routing through the Vulkan
     /// hw-frame upload when the GPU ProRes encoder is active (its input
     /// contract is VULKAN-format frames, not CPU planes).
-    fn send_cpu_frame(&mut self, sw_frame: &ffmpeg::frame::Video) -> Result<()> {
+    fn send_cpu_frame(&mut self, sw_frame: &mut ffmpeg::frame::Video) -> Result<()> {
+        self.stamp_colours(sw_frame);
         if let Some(hw) = self.vulkan_hw.as_mut() {
             let hw_frame = hw.upload(sw_frame)?;
             self.encoder.send_frame(&hw_frame)
@@ -851,6 +860,24 @@ impl H265Encoder {
         } else {
             self.encoder.send_frame(sw_frame)
                 .map_err(|e| Error::Ffmpeg(format!("send_frame: {e}")))
+        }
+    }
+
+    /// A ProRes frame says in its own header which colours it holds, and the
+    /// ProRes encoders read that from the FRAME they are handed, not from
+    /// their context: a frame for one is given the context's colours
+    /// (video-range Rec.709, set where the encoder is made). Frames for the
+    /// HEVC encoders are left as they are: those state their colours once,
+    /// from the context.
+    fn stamp_colours(&self, frame: &mut ffmpeg::frame::Video) {
+        unsafe {
+            let ctx = self.encoder.as_ptr();
+            if (*ctx).codec_id != ffmpeg::ffi::AVCodecID::AV_CODEC_ID_PRORES { return; }
+            let f = frame.as_mut_ptr();
+            (*f).color_range = (*ctx).color_range;
+            (*f).color_primaries = (*ctx).color_primaries;
+            (*f).color_trc = (*ctx).color_trc;
+            (*f).colorspace = (*ctx).colorspace;
         }
     }
 
@@ -1044,7 +1071,7 @@ impl H265Encoder {
         self.frame_count += 1;
 
         // Send + drain.
-        self.send_cpu_frame(&yuv_frame)?;
+        self.send_cpu_frame(&mut yuv_frame)?;
         self.drain_packets()?;
         Ok(())
     }
@@ -1098,7 +1125,7 @@ impl H265Encoder {
         yuv_frame.set_pts(Some(self.frame_count));
         self.frame_count += 1;
 
-        self.send_cpu_frame(&yuv_frame)?;
+        self.send_cpu_frame(&mut yuv_frame)?;
         self.drain_packets()?;
         Ok(())
     }
@@ -1146,7 +1173,7 @@ impl H265Encoder {
         yuv_frame.set_pts(Some(self.frame_count));
         self.frame_count += 1;
 
-        self.send_cpu_frame(&yuv_frame)?;
+        self.send_cpu_frame(&mut yuv_frame)?;
         self.drain_packets()?;
         Ok(())
     }
@@ -1301,7 +1328,7 @@ impl H265Encoder {
         }
         frame.set_pts(Some(self.frame_count));
         self.frame_count += 1;
-        self.send_cpu_frame(&frame)?;
+        self.send_cpu_frame(&mut frame)?;
         self.drain_packets()?;
         Ok(())
     }
@@ -2350,6 +2377,78 @@ mod prores_surface_tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod prores_colour_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// The colours a ProRes `.mov` states: the `colr` box of its sample
+    /// entry (primaries, transfer, matrix) and the same three in the header
+    /// of every ProRes frame.
+    fn stated(path: &Path) -> (Option<(u16, u16, u16)>, Vec<(u8, u8, u8)>) {
+        let data = std::fs::read(path).unwrap();
+        let be16 = |o: usize| u16::from_be_bytes([data[o], data[o + 1]]);
+        let colr = data.windows(8).position(|w| w == b"colrnclc")
+            .map(|at| (be16(at + 8), be16(at + 10), be16(at + 12)));
+        let mut ictx = ffmpeg::format::input(path).unwrap();
+        let index = ictx.streams()
+            .find(|s| s.parameters().medium() == ffmpeg::media::Type::Video)
+            .map(|s| s.index())
+            .expect("a video stream");
+        let mut frames = Vec::new();
+        for (stream, packet) in ictx.packets() {
+            if stream.index() != index { continue; }
+            // size(4) 'icpf' | header size(2) version(2) creator(4) width(2)
+            // height(2) flags(1) reserved(1) | primaries transfer matrix
+            let d = packet.data().unwrap();
+            assert_eq!(&d[4..8], b"icpf");
+            frames.push((d[22], d[23], d[24]));
+        }
+        (colr, frames)
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vr180_prores_colour_{tag}_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A ProRes file from the readback encoders says it is Rec.709, in its
+    /// `colr` box and in every frame, whichever way its frames come in:
+    /// 8-bit RGB, 16-bit RGB with and without alpha, planes of 4:2:2. The
+    /// encoder is whichever of the two this machine opens (the GPU one where
+    /// there is a Vulkan device, the CPU one otherwise).
+    #[test]
+    fn a_prores_file_states_its_colours() {
+        crate::decode::init();
+        let dir = scratch("stated");
+        const W: usize = 64;
+        const H: usize = 64;
+        let feeds: [(&str, &dyn Fn(&mut H265Encoder)); 4] = [
+            ("rgb8", &|e| e.encode_frame(&vec![96u8; W * H * 3]).unwrap()),
+            ("rgb48", &|e| e.encode_frame_rgb48(&vec![96u8; W * H * 6]).unwrap()),
+            ("rgba64", &|e| e.encode_frame_rgba64(&vec![96u8; W * H * 8]).unwrap()),
+            ("planes", &|e| {
+                // 10 bits in the high bits of 16: grey.
+                let y: Vec<u8> = (0..W * H).flat_map(|_| (512u16 << 6).to_le_bytes()).collect();
+                let uv: Vec<u8> = (0..W * H).flat_map(|_| (512u16 << 6).to_le_bytes()).collect();
+                e.encode_frame_yuv422p10_msb(&y, &uv).unwrap()
+            }),
+        ];
+        for (name, feed) in feeds {
+            let out = dir.join(format!("{name}.mov"));
+            let mut encoder = H265Encoder::create_with_bit_depth(
+                &out, W as u32, H as u32, 30.0, 0, EncoderBackend::ProResKs, 10, 3).unwrap();
+            for _ in 0..3 { feed(&mut encoder); }
+            encoder.finish().unwrap();
+            let (colr, frames) = stated(&out);
+            assert_eq!(colr, Some((1, 1, 1)), "{name}: the colr box");
+            assert_eq!(frames, vec![(1, 1, 1); 3], "{name}: the frames' headers");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 
