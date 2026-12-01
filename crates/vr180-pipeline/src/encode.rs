@@ -269,11 +269,12 @@ impl VulkanProResHw {
             && Self::cached_device().is_ok()
     }
 
-    /// FFmpeg Vulkan device (shared, see [`Self::cached_device`]) + a
-    /// `yuv422p10le` frame pool for `w`×`h`. Any failure (encoder missing
-    /// from the build, no Vulkan driver) returns Err and the caller falls
-    /// back to CPU `prores_ks`.
-    fn init(w: u32, h: u32) -> Result<Self> {
+    /// FFmpeg Vulkan device (shared, see [`Self::cached_device`]) + a frame
+    /// pool for `w`×`h` of `sw_format` (`yuv422p10le`, or `yuv444p10le` for
+    /// the two 4444 profiles). Any failure (encoder missing from the build,
+    /// no Vulkan driver) returns Err and the caller falls back to CPU
+    /// `prores_ks`.
+    fn init(w: u32, h: u32, sw_format: ffmpeg::format::Pixel) -> Result<Self> {
         use ffmpeg::ffi::*;
         if ffmpeg::codec::encoder::find_by_name("prores_ks_vulkan").is_none() {
             return Err(Error::Ffmpeg(
@@ -293,7 +294,7 @@ impl VulkanProResHw {
             }
             let fctx = (*frames).data as *mut AVHWFramesContext;
             (*fctx).format    = AVPixelFormat::AV_PIX_FMT_VULKAN;
-            (*fctx).sw_format = AVPixelFormat::AV_PIX_FMT_YUV422P10LE;
+            (*fctx).sw_format = sw_format.into();
             (*fctx).width  = w as i32;
             (*fctx).height = h as i32;
             // Dynamic pool — frames are allocated as the encoder's
@@ -597,6 +598,17 @@ impl H265Encoder {
             .map_err(|e| Error::Ffmpeg(format!("output ctx {path:?}: {e}")))?;
 
         let mut codec_name = backend.codec_name();
+        // prores_ks / prores_ks_vulkan: the four 4:2:2 profiles take 4:2:2
+        // frames, 4444 and 4444 XQ take 4:4:4 ones. (Handed 4:2:2 frames
+        // with a 4444 profile they write an `ap4h` stream whose chroma is
+        // 4:2:2, which is no ProRes 4444.) A 4:4:4 encoder takes no planes
+        // (`wants_yuv422p10` is false), so its frames come as packed 16-bit
+        // RGB through swscale, chroma at full resolution.
+        let prores_ks_format = if prores_profile >= 4 {
+            ffmpeg::format::Pixel::YUV444P10LE
+        } else {
+            ffmpeg::format::Pixel::YUV422P10LE
+        };
         // GPU (Vulkan) ProRes: try FFmpeg 8.1's `prores_ks_vulkan` compute
         // encoder first — same bitstream, same profiles, ~5× the throughput
         // of the threaded CPU encoder at 8K. ANY init failure (encoder not
@@ -606,7 +618,7 @@ impl H265Encoder {
         if backend == EncoderBackend::ProResKs
             && std::env::var_os("VR180_NO_PRORES_VULKAN").is_none()
         {
-            match VulkanProResHw::init(w, h) {
+            match VulkanProResHw::init(w, h, prores_ks_format) {
                 Ok(hw) => {
                     codec_name = "prores_ks_vulkan";
                     vulkan_hw = Some(hw);
@@ -662,7 +674,7 @@ impl H265Encoder {
             // the profile's 4:2:2/4:4:4 internally. p010le would halve the
             // chroma before a 4:2:2 codec; the rest are 8-bit.
             (_,  EncoderBackend::ProResVideoToolbox)  => ffmpeg::format::Pixel::AYUV64LE,
-            (_,  EncoderBackend::ProResKs)            => ffmpeg::format::Pixel::YUV422P10LE,
+            (_,  EncoderBackend::ProResKs)            => prores_ks_format,
             _                                         => ffmpeg::format::Pixel::YUV420P,
         };
 
@@ -672,8 +684,8 @@ impl H265Encoder {
             (*raw).width = w as i32;
             (*raw).height = h as i32;
             // The Vulkan encoder's input contract is VULKAN hwframes; the
-            // sw format (yuv422p10le, what the CPU feeds still produce and
-            // what `enc_pix_fmt` stays set to) lives on the frames ctx.
+            // sw format (what the CPU feeds still produce and what
+            // `enc_pix_fmt` stays set to) lives on the frames ctx.
             (*raw).pix_fmt = if vulkan_hw.is_some() {
                 ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_VULKAN
             } else {
@@ -775,15 +787,23 @@ impl H265Encoder {
                     // apco / apcs / ap4h / ap4x).
                     (*raw).codec_tag = 0;
                     (*raw).bit_rate = 0;
-                    // Profile is read from the encoder context's
-                    // `profile` field directly.
+                    // prores_videotoolbox is given the profile in the
+                    // encoder context's `profile` field.
                     if prores_profile >= 0 {
                         (*raw).profile = prores_profile;
                     }
                     if matches!(backend, EncoderBackend::ProResKs) {
-                        // prores_ks / prores_ks_vulkan: pin the QuickTime
-                        // "Apple" vendor tag so QuickTime / FCP recognize
-                        // the file as native ProRes (not "Other").
+                        // prores_ks / prores_ks_vulkan do NOT: they go by
+                        // their own `profile` option, whose default is
+                        // "auto" = HQ for 4:2:2 frames, whatever the
+                        // context's field says. Without this every profile
+                        // asked for came out as the same HQ file.
+                        if prores_profile >= 0 {
+                            set_opt(raw, "profile", &prores_profile.to_string())?;
+                        }
+                        // Pin the QuickTime "Apple" vendor tag so QuickTime /
+                        // FCP recognize the file as native ProRes (not
+                        // "Other").
                         set_opt(raw, "vendor", "apl0")?;
                         if let Some(hw) = vulkan_hw.as_ref() {
                             // GPU encoder: the frames ctx carries the input
@@ -2448,6 +2468,71 @@ mod prores_colour_tests {
             assert_eq!(colr, Some((1, 1, 1)), "{name}: the colr box");
             assert_eq!(frames, vec![(1, 1, 1); 3], "{name}: the frames' headers");
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The profile a ProRes `.mov` is of (the sample entry's four letters)
+    /// and the chroma its frames say they hold (2 = 4:2:2, 3 = 4:4:4), with
+    /// the bytes of its video packets.
+    fn profile_of(path: &Path) -> (String, Vec<u8>, usize) {
+        let mut ictx = ffmpeg::format::input(path).unwrap();
+        let (index, tag) = ictx.streams()
+            .find(|s| s.parameters().medium() == ffmpeg::media::Type::Video)
+            .map(|s| (s.index(), unsafe { (*s.parameters().as_ptr()).codec_tag }))
+            .expect("a video stream");
+        let (mut chroma, mut bytes) = (Vec::new(), 0);
+        for (stream, packet) in ictx.packets() {
+            if stream.index() != index { continue; }
+            let d = packet.data().unwrap();
+            assert_eq!(&d[4..8], b"icpf");
+            chroma.push(d[20] >> 6);
+            bytes += d.len();
+        }
+        (String::from_utf8_lossy(&tag.to_le_bytes()).into_owned(), chroma, bytes)
+    }
+
+    /// Each of the six profiles comes out as that profile: its own four
+    /// letters, 4:2:2 frames for the first four and 4:4:4 frames for the two
+    /// 4444 ones, and more bytes from one to the next on a picture with
+    /// detail. Whichever way the frames come in.
+    #[test]
+    fn a_prores_file_is_of_the_profile_asked_for() {
+        crate::decode::init();
+        let dir = scratch("profile");
+        const W: usize = 256;
+        const H: usize = 128;
+        // Noise that a profile has to spend bits on.
+        let mut seed = 0x2545f491u32;
+        let mut noise = |n: usize| -> Vec<u8> {
+            (0..n).map(|_| { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; (seed >> 24) as u8 }).collect()
+        };
+        let (rgb8, rgb48, rgba64) = (noise(W * H * 3), noise(W * H * 6), noise(W * H * 8));
+        let want = [("apco", 2u8), ("apcs", 2), ("apcn", 2), ("apch", 2), ("ap4h", 3), ("ap4x", 3)];
+        let mut sizes = Vec::new();
+        for (profile, (tag, chroma)) in want.iter().enumerate() {
+            for feed in ["rgb8", "rgb48", "rgba64"] {
+                let out = dir.join(format!("{profile}_{feed}.mov"));
+                let mut encoder = H265Encoder::create_with_bit_depth(
+                    &out, W as u32, H as u32, 30.0, 0, EncoderBackend::ProResKs, 10, profile as i32).unwrap();
+                assert_eq!(encoder.wants_yuv422p10(), *chroma == 2, "profile {profile}");
+                for _ in 0..3 {
+                    match feed {
+                        "rgb8" => encoder.encode_frame(&rgb8).unwrap(),
+                        "rgb48" => encoder.encode_frame_rgb48(&rgb48).unwrap(),
+                        _ => encoder.encode_frame_rgba64(&rgba64).unwrap(),
+                    }
+                }
+                encoder.finish().unwrap();
+                let (got, frames, bytes) = profile_of(&out);
+                assert_eq!(got, *tag, "profile {profile}, {feed}");
+                assert_eq!(frames, vec![*chroma; 3], "profile {profile}, {feed}: the frames' chroma");
+                let (colr, headers) = stated(&out);
+                assert_eq!(colr, Some((1, 1, 1)), "profile {profile}, {feed}: the colr box");
+                assert_eq!(headers, vec![(1, 1, 1); 3], "profile {profile}, {feed}");
+                if feed == "rgb48" { sizes.push(bytes); }
+            }
+        }
+        assert!(sizes.windows(2).all(|w| w[0] < w[1]), "bytes by profile: {sizes:?}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
