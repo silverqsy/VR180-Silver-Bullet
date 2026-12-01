@@ -6800,7 +6800,7 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
         opens as "Insta360 X6 raw video", 3840 × 3840 at 59.940, 120
         frames, none dropped; it plays, and Export selected writes
         8192 × 4096 through NVENC (120 frames, stereo sound).
-      - **Whole takes of a later camera build**, eight on the share:
+      - **Whole takes**, eight on the share:
         3840² at 60, 50 and 30, the 10-bit 3840², 5120², 5504² with a
         record for each eye, 5760² and 6000² scaled. Each one's own list
         gives the pairs of a walk, 5972 in all; three of them have the
@@ -6810,7 +6810,7 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
         a half-equirect and a lens frame export, upright, black outside
         the frame.
       - **Real takes that state a circle** (the item had none): seven on
-        the share. A 5760² and a 6000² one of the later build state it
+        the share. The 5760² and the 6000² one of the eight above state it
         with `enabled: true`; five 6000² ones of 2026-11-28 state it with
         no `enabled` at all. In the first pair of every one of them, both
         eyes, EVERY sample outside the stated circle is 64 (19.5 % of a
@@ -6846,7 +6846,7 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
         build): residual 0.052° | 0.210° (3840² at 60), 0.044° | 0.193°
         (5760² at the sensor's own pixels), 0.149° | 0.190° (5760²
         scaled), 0.125° | 0.194° (6000² scaled); yaw between the eyes
-        0.00° to 0.09° | 0.6° to 1.1°. In a take of the later build near
+        0.00° to 0.09° | 0.6° to 1.1°. In one of the eight whole takes near
         things lie further left in the right eye, so its channels are
         the sensors they were. The app's records are right. So the
         circle a camera draws lies off its lens's centre by the distance
