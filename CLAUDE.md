@@ -7004,6 +7004,42 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       the stream, with its projection boxes and its sound (a `.360`
       clip, 8192 × 4096, 45 frames in 5.7 s through `prores_ks_vulkan`).
 
+68. **A snapshot in a view that shows one picture (2026-12-01, Mac; for
+    2.6.1).** Reported from the app while 2.6.1 was being prepared: a
+    snapshot came out at the preview's size. The app's log had it four
+    times that hour: `768×768, preview_fallback=true`, each fifteen
+    seconds after the request, in the Single eye view.
+    - **Cause.** `poll_snapshot` waits for the still of the paused frame
+      at the export's eye size and knew it by its size: two eyes side by
+      side (`out.0 * 2`), or one eye for a single-eye CLIP. A view that
+      composes one picture an eye's size (`PreviewMode::Anaglyph`,
+      `Overlay50`, `SingleEye`) gives a still `out.0` wide. The still was
+      rendered, at the right size, and never taken for the one waited
+      for: after 15 s the preview's texture was saved in its place. So
+      since the snapshot was written (`6f2fa59`: every release from
+      2.5.1 on). Zoomed in or not made no difference.
+    - **Fix.** One rule for the size a view composes,
+      `PreviewMode::composed_dims(single_eye, eye)` in `decoder.rs` (the
+      pipeline's `output_dims`, a single-eye source being its one eye
+      whatever the view), and `poll_snapshot` waits for a still of that
+      size (`snapshot::is_awaited_still`). A snapshot in those views is
+      the view's picture at the export's eye size. Both still paths
+      compose through the one function (`render_still_from_pair`, and
+      `render_zoom_detail` for a `.360`), so the rule holds for both.
+    - **Tests.** `a_snapshot_waits_for_the_picture_its_view_composes`
+      (the rule and the check). A GPU one, ignored like its neighbours
+      and run by name, `a_snapshots_still_is_the_size_its_view_composes`:
+      a still at a named eye size through the real passes, in each of
+      the four views, of two eyes and of a single-eye source, has the
+      size the rule gives. Tests braw 6, core 63, fisheye 93, gui 95,
+      pipeline 332.
+    - **Not done.** Not seen in the window: the app was running from the
+      build before, and a rebuild waits for it to be closed. A `.360`
+      clip's snapshot was not tried by itself: its still is composed by
+      the same function and known by the same rule.
+    - **WINDOWS.** Shared code, nothing gated: `app/snapshot.rs`, and one
+      method on `decoder::PreviewMode`. Not compiled there.
+
 27. **2.5.5 release (2026-11-07, Mac) — PUBLISHED: tag `v2.5.5` @ `90f11b7`
    (`gh release edit v2.5.5 --draft=false --latest`; assets = DMG + mac app
    zip + darwin-only `latest.json`, live at `releases/latest/download/latest.json`

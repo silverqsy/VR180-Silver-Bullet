@@ -41,6 +41,12 @@ pub(super) fn original_frame_saved(pair: &vr180_pipeline::sensor_dng::WrittenPai
         .join(" + ")
 }
 
+/// Whether `still` (its moment, width and height) is the picture a snapshot
+/// of the frame shown at `shown_s` waits for: that frame, at the size `want`.
+pub(super) fn is_awaited_still(still: (f64, u32, u32), shown_s: f64, want: (u32, u32)) -> bool {
+    (still.0 - shown_s).abs() < 0.02 && (still.1, still.2) == want
+}
+
 /// A snapshot in flight: the still path renders the paused frame at the
 /// export's per-eye size `out`; `poll_snapshot` writes it once it lands.
 pub(super) struct SnapshotReq {
@@ -88,11 +94,13 @@ impl App {
     pub(super) fn poll_snapshot(&mut self, ctx: &egui::Context) {
         let Some((out, since)) = self.snapshot_pending.as_ref().map(|r| (r.out, r.since)) else { return; };
         let cur = self.current_display.as_ref().map(|d| (d.timestamp_s, d.frame_idx));
-        // The still is two eyes side by side, or the one eye of a single-eye clip.
-        let still_w = if self.clip_single_eye() { out.0 } else { out.0 * 2 };
+        // The still is what the view composes of eyes of the export's size:
+        // the two side by side, or one picture an eye's size (one eye, the
+        // anaglyph, the overlay, and any view of a single-eye clip). Waited
+        // for at two eyes' width in each of those, it never came.
+        let want = self.settings.preview_mode.composed_dims(self.clip_single_eye(), out);
         let ready = match (&self.full_res_display, cur) {
-            (Some(f), Some((ts, _))) =>
-                (f.timestamp_s - ts).abs() < 0.02 && f.width == still_w && f.height == out.1,
+            (Some(f), Some((ts, _))) => is_awaited_still((f.timestamp_s, f.width, f.height), ts, want),
             _ => false,
         };
         let timed_out = since.elapsed().as_secs_f32() > 15.0;

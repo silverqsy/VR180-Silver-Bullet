@@ -64,6 +64,34 @@ fn a_frame_as_the_sensor_recorded_it_goes_where_its_snapshot_does() {
     assert_eq!(original_frame_saved(&pair(vec![(1, 11)]), "TAKE_frame3-2"), "TAKE_frame3-2_CAM1.dng");
 }
 
+/// A snapshot waits for the picture its view composes of eyes of the
+/// export's size. A view that shows one picture an eye's size (one eye, the
+/// anaglyph, the overlay) composes that and not two eyes side by side:
+/// waited for at twice its width it never came, and after the wait the
+/// preview was saved in its place, at the preview's working size.
+#[test]
+fn a_snapshot_waits_for_the_picture_its_view_composes() {
+    use super::is_awaited_still;
+    use crate::decoder::PreviewMode;
+    let out = (4096, 4096);
+    assert_eq!(PreviewMode::Sbs.composed_dims(false, out), (8192, 4096));
+    for mode in [PreviewMode::Anaglyph, PreviewMode::Overlay50, PreviewMode::SingleEye] {
+        assert_eq!(mode.composed_dims(false, out), out, "{mode:?}");
+        // The still of that view, of the frame on screen, is the one waited for.
+        assert!(is_awaited_still((12.5, out.0, out.1), 12.5, mode.composed_dims(false, out)), "{mode:?}");
+    }
+    // A single-eye clip shows its one eye in every view.
+    for mode in [PreviewMode::Sbs, PreviewMode::Anaglyph, PreviewMode::Overlay50, PreviewMode::SingleEye] {
+        assert_eq!(mode.composed_dims(true, out), out, "{mode:?}");
+    }
+    // Side by side as before; a still of another frame, or of the frame at
+    // another size (the magnifier's, at the source's own), is not it.
+    assert!(is_awaited_still((12.5, 8192, 4096), 12.5, (8192, 4096)));
+    assert!(!is_awaited_still((12.6, 8192, 4096), 12.5, (8192, 4096)));
+    assert!(!is_awaited_still((12.5, 7680, 3840), 12.5, (8192, 4096)));
+    assert!(!is_awaited_still((12.5, 4096, 4096), 12.5, (8192, 4096)));
+}
+
 /// A frame the sensor recorded takes the next name while a file of
 /// either channel is in the folder.
 #[test]

@@ -246,6 +246,19 @@ picture, the order of the eyes and the stabilization were right with the
   point and went back to the in point, the sound played on past the out
   point. It goes back with the picture now.
 
+### Snapshot: the Single eye, Anaglyph and overlay views
+
+- **A snapshot is saved at the export's size in every view.** With the
+  preview set to Single eye, Anaglyph or 50% overlay, a snapshot waited
+  fifteen seconds and then saved the preview as it stood, at its working
+  size (768 pixels across unless set otherwise), in place of the frame at
+  the export's size (also in 2.6.0 and earlier). The full-size picture was
+  rendered, and then looked for at the width of two eyes side by side,
+  which those views do not have. A snapshot now saves what the view shows
+  at the export's eye size, at once: one eye, the anaglyph or the overlay.
+  The side by side view was not affected, nor the DNG a raw clip's
+  snapshot writes beside the picture.
+
 ### Opening clips: the window does not wait
 
 - **Many clips at once.** Files that are dropped on the window, picked, or

@@ -513,6 +513,15 @@ impl PreviewMode {
             PreviewMode::SingleEye => vr180_pipeline::gpu::PreviewMode::SingleEye,
         }
     }
+    /// The size of the picture this view composes of eyes of `eye`: the two
+    /// side by side, or one picture an eye's size (the anaglyph, the overlay,
+    /// one eye). A single-eye source (`single_eye`) shows its one eye
+    /// whatever the view. What a still of the view measures, and so what a
+    /// snapshot waits for.
+    pub fn composed_dims(self, single_eye: bool, eye: (u32, u32)) -> (u32, u32) {
+        let mode = if single_eye { vr180_pipeline::gpu::PreviewMode::SingleEye } else { self.to_pipeline() };
+        mode.output_dims(eye.0, eye.1)
+    }
 }
 
 impl Default for Settings {
@@ -6094,6 +6103,37 @@ mod preview_dims_tests {
             &pipeline, vr180_pipeline::SourceKind::Insta360Insv, &s, 30.0, &pair, None, None, 0, None, None, None,
         ).expect("render").expect("a still");
         assert_eq!((ow, oh), (2 * w, w), "side by side: 2:1, each eye square");
+    }
+
+    /// A snapshot's still (a still at an eye size that is named), through
+    /// the real projection and compose passes, in each view and for a
+    /// single-eye source: the size `PreviewMode::composed_dims` gives, which
+    /// is the size the snapshot waits for. Needs a GPU.
+    #[test]
+    #[ignore]
+    fn a_snapshots_still_is_the_size_its_view_composes() {
+        let pipeline = Device::new().expect("a GPU device");
+        vr180_pipeline::gpu::clear_gpu_error();
+        let (w, h) = (600u32, 400u32);
+        let pair = vr180_pipeline::fisheye_decode::FisheyePair {
+            left: vec![128u8; (w * h * 4) as usize], right: vec![128u8; (w * h * 4) as usize],
+            eye_w: w, eye_h: h, bit_depth: 8, pts_s: 0.0, gpu: None,
+        };
+        let out = (512u32, 384u32);
+        for mode in [PreviewMode::Sbs, PreviewMode::Anaglyph, PreviewMode::Overlay50, PreviewMode::SingleEye] {
+            for single_eye in [false, true] {
+                let mut s = Settings::default();
+                s.fisheye_output_mode = FisheyeOutputMode::HalfEquirect;
+                s.preview_mode = mode;
+                let s = if single_eye { s.for_single_eye() } else { s };
+                let (_tex, ow, oh) = render_still_from_pair(
+                    &pipeline, vr180_pipeline::SourceKind::Insta360Insv, &s, 30.0, &pair, None, None, 0, Some(out), None, None,
+                ).expect("render").expect("a still");
+                assert_eq!((ow, oh), mode.composed_dims(single_eye, out), "{mode:?}, a single-eye source: {single_eye}");
+            }
+        }
+        let _ = pipeline.device.poll(wgpu::PollType::wait_indefinitely());
+        assert_eq!(vr180_pipeline::gpu::last_gpu_error(), None, "GPU error while rendering the stills");
     }
 
     /// A generic fisheye file (the one fisheye source that needs no lens
