@@ -3505,7 +3505,7 @@ mod tests {
 
     #[test]
     fn level_tables_are_the_cameras() {
-        // Length and an FNV-1a of each table as the camera side publishes them.
+        // Length and an FNV-1a of each table as the format's description gives them.
         let want: [(usize, u64); 5] = [
             (1984, 0xdb55487329ac38a5),
             (416, 0x9986b593b4e9da05),
@@ -4026,7 +4026,7 @@ mod tests {
     fn the_later_block_layout_reads_as_it_is_written() {
         // Four rows of 32 samples with the widths 5 | 11, 0 | 3, 7 = 7 and
         // 2 | 6: written from the layout's description by another program,
-        // which read them back with a transcription of the camera side's
+        // which read them back with a transcription of the format's
         // reference reader.
         let stream: [u8; 86] = [
             181, 4, 16, 156, 222, 216, 141, 38, 33, 115, 8, 192, 118, 140, 186, 128, 162, 88, 153, 246, 144, 75, 211, 19,
@@ -4165,8 +4165,8 @@ mod tests {
         println!("request {} ({:?}): 24 tiles match their checksums", got.request, got.profile);
     }
 
-    /// The camera side's reference digests on the sample takes (skipped when
-    /// the volume is not mounted): FNV-1a of a pair's two eyes.
+    /// The reference digests of the sample takes (skipped when the volume
+    /// is not mounted): FNV-1a of a pair's two eyes.
     #[test]
     fn sample_takes_decode_to_the_reference_pixels() {
         let root = Path::new("/Volumes/Database/x6/1115 raw video");

@@ -269,7 +269,7 @@ pub struct RawCamera {
 impl RawCamera {
     /// The Insta360 X6's sensor as its own DNG stills describe it
     /// (calibration illuminant D65). A raw video take records no white
-    /// balance of its own: the neutral is the camera side's reference grey.
+    /// balance of its own: the neutral is the camera's reference grey.
     pub const X6: RawCamera = RawCamera {
         color_matrix: [
             [0.71875, -0.1484375, -0.09375],

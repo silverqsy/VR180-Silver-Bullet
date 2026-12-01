@@ -2816,17 +2816,17 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
      the hardest take: unstabilized 2.60 px a frame; pose at the stamp
      (before) 1.52; this rule 0.42; with 3 ms more 0.06. Per-row
      correction, same take with those 3 ms: top of the frame 0.54 → 0.13,
-     middle 0.15 → 0.06, reversed 1.14. ASKED OF THE CAMERA SIDE: the
-     shutter time of every frame (and the gyro's lag if known).
-     ANSWERED the same evening (their note beside the takes): a later
-     camera build writes `exposure.csv` beside the capture, header
+     middle 0.15 → 0.06, reversed 1.14. WHAT WAS MISSING: the shutter
+     time of every frame (and the gyro's lag). TAKES OF A LATER CAMERA
+     BUILD CARRY THE FIRST (a note beside them describes it): that
+     build writes `exposure.csv` beside the capture, header
      `request,cam0_exposure_ns,cam1_exposure_ns`, the integration time of
      each eye in ns, rows only for pairs that were written, an eye's
      value left empty when the sensor did not report it (`seal.json`
      counts such pairs in `exposure_missing_pairs`); row `r`'s
      mid-exposure = that eye's stamp + `r × line_period_ns` + half its
      integration time; zero, empty or no file = unknown, the old rule.
-     Checked on their side against the sensor's own reported exposure
+     The note states a check against the sensor's own reported exposure
      (58 eye frames, then 140 on a 50p take where it ran 8.66–12.60 ms).
      IN THE APP: `x6b::read_exposures`, `build_imu` adds half the frame's
      own time to `stamp + readout / 2` (channel 0's value, the other
@@ -2851,13 +2851,13 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
      the stamps. The user asked for no picture-based check on that take
      (long shutters, much motion blur), so nothing was measured from its
      pictures. STILL OPEN: the gyro's own lag
-     (their words: the sensor service's stamps, filter delay unmeasured;
+     (the same note: the sensor service's stamps, filter delay unmeasured;
      the 1.1 ms of the camera's own files and this unit's fitted axes
      are not to be taken as constants for every unit) — with a take that
      has `exposure.csv` it can be measured as the fitted offset minus
      half the shutter (`raw_gyro_flow.py`). For the takes already shot
-     they agree no shutter time can be recovered and no uniform 3 ms
-     should be filled in.
+     no shutter time can be recovered, and no uniform 3 ms is filled
+     in.
      Diagnostics: `VR180_IMU_PHASE_OFFSET_MS`, `VR180_RS_SCALE`,
      `VR180_INSV_BASIS`, `VR180_LOCK_REF_FRAME`.
    - **Demosaic** (2026-11-16; `bayer.rs` = the specification and the CPU
