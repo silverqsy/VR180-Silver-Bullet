@@ -6866,6 +6866,45 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
         inside the circle); nothing else does. The local export harness
         here has an `align` mode since (`VR180_MODE=align` prints
         `measure_stereo_align`'s result).
+    - **MAC SIDE PULLED IT (2026-12-01, Mac):** `17e073b` to `0c2eba8`, the
+      two commits of the bullet above (item 67's Windows bullet has no
+      code). It builds; tests braw 6, core 63, fisheye 93, gui 94,
+      pipeline 332, the numbers of the push; no changed line lies inside
+      a macOS-gated item. `recorded_circle` has one reader, the noise
+      measurement of a lossy archive copy: nothing else of the app goes
+      by it.
+      - **The takes on the share, by what they state.** Of 126
+        `clip.json`, 117 state no circle, 4 state one with `enabled: true`
+        (the takes of the two frames among them) and 5 state one with no
+        `enabled`: the five 6000² takes of 2026-11-28, 837 GB of capture
+        between them.
+      - **The frames of two of those five** (the first pair, one in the
+        middle and the last but one of each; 6000 × 6000, a record for
+        each eye). Every sample outside the stated circle is 64, 18.83 %
+        of each eye's frame, and of the samples in the pixel inside its
+        edge 29 to 48 % are. With the two centres exchanged between the
+        channels 24 to 48 thousand samples outside are not 64: the black
+        lies where the take says. The noise of a pair and the one after
+        it, measured without the circle | inside it: `b` at its floor
+        (0.0001) | 0.27 to 0.34, `a` 0.018 to 0.037 either way.
+      - **A lossy copy of 16 pairs at 1 bit a pixel through
+        `hevc_videotoolbox`**, the build before the range | this one. One
+        of the five: `b` 0.0001 | 0.33; 1.10 | 1.02 bits a pixel; 0.63 |
+        0.55 values rms from the take (2.27 | 1.58 codes). The 6000² and
+        the 5760² take that state it with `enabled: true`, and a 5120²
+        take that states none: the same setting, size, noise and error to
+        every digit, and the copy's files the same but for 6 to 8 bytes
+        of the capture, which differ as much between two runs of one
+        build (the hardware encoder).
+      - **The centres**, read off the takes here: on a 3840² take the
+        stated ones are the app's two lens centres exchanged, to a
+        thousandth of a pixel (5.7 px apart); on a 6000² one exchanged
+        and 1.9 px less each way. The alignment measurement of the bullet
+        above was not repeated.
+      - **Not run:** the stored export and preview lists (none makes an
+        archive copy) and the app's window. No archive copy of one of the
+        five is on the share: none was made with their noise at black
+        measured as none.
 
 67. **ProRes 4444 on a Mac from 4:4:4 surfaces; 4444 XQ no longer offered
     (2026-12-01, Mac; UNRELEASED).** The user: make 4444 real 4:4:4, and
