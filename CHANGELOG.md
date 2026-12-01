@@ -334,6 +334,25 @@ file states its colours (Rec. 709), which the files of the other
 encoder did not. The export bar says when it is at work. Frames the
 hardware encoder takes are encoded by it as before.
 
+### Windows: ProRes exports
+
+- **The ProRes profile picked is the profile written.** On Windows every
+  ProRes export came out as ProRes 422 HQ, whichever profile was picked
+  in Export format: Proxy, LT, Standard (the default), HQ, 4444 and
+  4444 XQ all wrote the same file (also in 2.6.0). Each writes its own
+  now. An export at the default, Standard, is about a
+  third smaller than the same export from an earlier version; pick HQ
+  for what those wrote. 4444 and 4444 XQ are written from frames with
+  full-resolution colour.
+- **A ProRes file states its colours.** The picture in a ProRes export
+  was Rec. 709 in video range, as an H.265 export's is, but the file did
+  not say so, neither in its header nor in its frames, and a player or
+  an editing program had to guess (also in 2.6.0). Every ProRes export
+  states Rec. 709 now. The picture itself is unchanged.
+
+Both hold on a Mac as well for a frame that neither of Apple's ProRes
+encoders takes.
+
 ## 2.6.0 — 2026-11-24
 
 ### Insta360 X6: raw video

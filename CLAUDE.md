@@ -6484,6 +6484,99 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       Windows: not
       compiled there; the change is inside macOS-gated code but for the
       comment and the log line of `open_portable_sink`.
+    - **WINDOWS (2026-11-30, Windows box, RTX 4090).** Pulled `c9d816b` →
+      `5b29404`. It builds as pushed, and the 61 exports of the A/B set are
+      byte-identical per stream to the stored set, with the same 38
+      engagements of a fast arm: on Windows the range compiles to one more
+      branch of a log line. Two things were then found in what a Windows
+      ProRes export writes, both in `H265Encoder::create_with_bit_depth`
+      (shared code), both in 2.6.0's files too. At the end: tests braw 6,
+      core 63, fisheye 92, gui 96, pipeline 341 of 342 with the GPU ones
+      (the one is the fingerprint tool); the 44 preview-probe cases print
+      the stored lines.
+      - **A ProRes file stated no colours** (the question the item leaves
+        open). No `colr` box; ffprobe reads primaries, transfer and matrix
+        as unknown; the header of every ProRes frame says 2-2-2
+        (unspecified). From `prores_ks_vulkan` and from `prores_ks` alike.
+        The picture in them is video-range Rec.709: the GPU compose, or
+        swscale with its matrix stated, as for an H.265 export, which
+        says so. NOW: the four colour fields are set on every encoder's
+        context (the ProRes ones were left out), and the muxer writes
+        `colr` (nclc 1-1-1) from them. The three colour bytes of a frame's
+        header are another matter: both encoders take them from the FRAME
+        they are handed, not from the context (with the context's tags
+        alone the box is there and every frame still says 2-2-2, on both:
+        tried). So `send_cpu_frame` gives each frame of a ProRes encoder
+        the context's colours (`stamp_colours`), and the Vulkan upload
+        carries them to the frame it sends with the pts. Frames for the
+        HEVC encoders are not touched. CHECKED: the 61 exports before and
+        after, 57 byte-identical per stream; the four ProRes files have
+        the box and, in every one of their packets, the same bytes but for
+        the header's three, with the same sound. ProRes exports with the
+        Vision Pro metadata (a half-equirect, a disc, a `.360`) keep their
+        projection boxes and decode end to end; two ProRes parts join and
+        the joined file has the box.
+      - **Every ProRes profile came out as HQ.** Proxy, LT, Standard (the
+        app's default), HQ, 4444 and 4444 XQ wrote the same file, byte for
+        byte: `apch`, 4:2:2. `create_with_bit_depth` put the profile in the
+        context's `profile` field, which is what a Mac's
+        `prores_videotoolbox` is given (not looked at here);
+        `prores_ks` and `prores_ks_vulkan` go by their own `profile`
+        option, whose default is "auto", HQ for 4:2:2 frames. NOW: the
+        option is set for those two. The two 4444 profiles also need 4:4:4
+        frames (handed 4:2:2 ones with a 4444 profile, both encoders write
+        an `ap4h` stream whose chroma is 4:2:2: tried with the FFmpeg
+        command): for them the encoder's format is `yuv444p10le`, the pool
+        of the GPU encoder is made in it (`VulkanProResHw::init` takes the
+        format), and since such an encoder takes no planes
+        (`wants_yuv422p10` is false) every export loop hands it the packed
+        16-bit frame, which swscale converts with the chroma at full
+        resolution. No loop was edited. CHECKED, an Osmo clip at
+        3072 × 1536, 20 frames, GPU encoder | CPU encoder, MB: Proxy 8.0 |
+        8.0 (`apco`), LT 19.5 | 19.6 (`apcs`), Standard 27.4 | 27.6
+        (`apcn`), HQ 40.2 | 40.7 (`apch`, the same bytes as before the
+        change), 4444 57.9 | 58.7 (`ap4h`, 4:4:4), 4444 XQ 76.5 | 78.3
+        (`ap4x`, 4:4:4). Pictures against HQ, of 255: 4444 and XQ within
+        0.02 signed and 0.5 mean |Δ|, Standard 0.6, Proxy 2.1; the GPU
+        encoder against the CPU one 0.2 at HQ and at 4444. The same
+        through the other paths, for Proxy, Standard, 4444 and 4444 XQ:
+        the portable loop, the `.360` feed and a raw take (twelve exports),
+        a lens frame with the Vision Pro metadata at 4444, the CPU encoder
+        at 4444: the four letters, the chroma and the colours asked for,
+        every file decodes end to end.
+        At 8192 × 4096 the 4:2:2 profiles ride the planes as before (an
+        Osmo clip: HQ 17.2 frames a second, Standard 17.6; a `.360` at HQ
+        15.1) and 4444 the packed frame and swscale (7.7; a `.360` 8.6).
+        FROM THE APP'S WINDOW, a `.360` clip at the default, 8192 × 4096:
+        `apcn`, the box, its projection boxes and its sound, 45 frames in
+        3.2 s. Test `encode::prores_colour_tests::
+        a_prores_file_is_of_the_profile_asked_for` (six profiles, three
+        ways frames come in: the four letters, the frames' chroma, the
+        colours, more bytes from one profile to the next), run on both
+        encoders. The 61 exports at the end against the set after the
+        colour change: 61 byte-identical (the local harness asks for HQ
+        where it asked for Proxy and got HQ).
+      - **What a Windows user sees.** A ProRes export at the default
+        (Standard) is a third smaller than the same export from 2.6.0,
+        which was HQ; HQ has to be picked to get what earlier versions
+        wrote.
+      - **MAC SIDE.** `create_with_bit_depth` is shared: on a Mac it is the
+        route of `prores_ks` (a frame VideoToolbox refuses twice) and of
+        `prores_videotoolbox` where frames come from a readback. (1)
+        Colours: both get the context's tags and the stamped frames.
+        `prores_ks` is the encoder checked here; the readback route into
+        `prores_videotoolbox` was run by nobody, and its context now
+        states what the surface route's context states
+        (`create_zero_copy_vt_impl` sets the same four). (2) Profile:
+        `prores_ks` on a Mac wrote HQ whatever was asked, as here; it now
+        writes the profile asked for, and 4444 / 4444 XQ from 4:4:4
+        frames. `prores_videotoolbox` is untouched (the context's field,
+        as before). A stored ProRes file that came through `prores_ks`
+        changes: three bytes a frame and the box, and the whole stream
+        where its profile was not HQ. Tests that open `ProResKs` with
+        profile 0 (the inline-audio ones, the join's) now write Proxy
+        files; nothing in them goes by the profile. The two new tests are
+        not gated; on a Mac they run on the CPU encoder.
 
 27. **2.5.5 release (2026-11-07, Mac) — PUBLISHED: tag `v2.5.5` @ `90f11b7`
    (`gh release edit v2.5.5 --draft=false --latest`; assets = DMG + mac app
