@@ -21,6 +21,37 @@ mod projection;
 pub use projection::{rows_for_both, EyeOutput, EyePicture, EyeProjection};
 use projection::ProjectionKernels;
 
+/// How the colour of a 10-bit two-plane surface of the hardware encoder is
+/// laid out (macOS): the luma plane holds a sample for every pixel, the
+/// chroma plane a Cb/Cr pair for every four pixels (P010, 4:2:0), for every
+/// two side by side (P210, 4:2:2) or for every pixel (P410, 4:4:4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceChroma {
+    P010,
+    P210,
+    P410,
+}
+
+impl SurfaceChroma {
+    /// Width and height of the chroma plane of a `width × height` surface.
+    pub fn plane_size(self, width: u32, height: u32) -> (u32, u32) {
+        match self {
+            Self::P010 => (width / 2, height / 2),
+            Self::P210 => (width / 2, height),
+            Self::P410 => (width, height),
+        }
+    }
+
+    /// The layout by its name and what it holds, for a log line.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::P010 => "P010 (4:2:0)",
+            Self::P210 => "P210 (4:2:2)",
+            Self::P410 => "P410 (4:4:4)",
+        }
+    }
+}
+
 /// One wgpu device + queue + default adapter + cached pipelines.
 ///
 /// Construction is async-under-the-hood; we wrap with `pollster::block_on`
@@ -104,6 +135,11 @@ pub struct Device {
     /// a future Windows P210-readback ProRes feed would reuse it).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     compose_sbs_p210_uv: P010ComposePipeline,
+    /// 4:4:4 UV variant (a chroma sample for every pixel) for the ProRes
+    /// 4444 feed of VideoToolbox ([`SurfaceChroma::P410`]). Consumed only
+    /// by the macOS-gated `compose_sbs_to_biplanar`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    compose_sbs_p410_uv: P010ComposePipeline,
     bilinear_sampler: wgpu::Sampler,
 
     /// The texture RGBA8 bytes are uploaded into before they are projected,
@@ -390,6 +426,9 @@ impl Device {
         let compose_sbs_p210_uv = P010ComposePipeline::create(
             &device, "p210_uv", COMPOSE_SBS_P210_UV_WGSL,
             wgpu::TextureFormat::Rg16Unorm);
+        let compose_sbs_p410_uv = P010ComposePipeline::create(
+            &device, "p410_uv", COMPOSE_SBS_P410_UV_WGSL,
+            wgpu::TextureFormat::Rg16Unorm);
         let bilinear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("bilinear"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -417,7 +456,7 @@ impl Device {
             gaussian_blur_16, sharpen_combine_16,
             mid_detail_combine_16, downsample_4x_16,
             compose_sbs, compose_preview,
-            compose_sbs_p010_y, compose_sbs_p010_uv, compose_sbs_p210_uv,
+            compose_sbs_p010_y, compose_sbs_p010_uv, compose_sbs_p210_uv, compose_sbs_p410_uv,
             bilinear_sampler,
             eye_upload_cache: Mutex::new(HashMap::new()),
             rgba16_eq_out_cache: Mutex::new(HashMap::new()),
@@ -2085,6 +2124,7 @@ const COMPOSE_SBS_BGRA_WGSL: &str = include_str!("shaders/compose_sbs_bgra.wgsl"
 const COMPOSE_SBS_P010_Y_WGSL:  &str = include_str!("shaders/compose_sbs_p010_y.wgsl");
 const COMPOSE_SBS_P010_UV_WGSL: &str = include_str!("shaders/compose_sbs_p010_uv.wgsl");
 const COMPOSE_SBS_P210_UV_WGSL: &str = include_str!("shaders/compose_sbs_p210_uv.wgsl");
+const COMPOSE_SBS_P410_UV_WGSL: &str = include_str!("shaders/compose_sbs_p410_uv.wgsl");
 const COMPOSE_PREVIEW_WGSL: &str = include_str!("shaders/compose_preview.wgsl");
 
 #[repr(C)]
@@ -5448,7 +5488,35 @@ impl Device {
         eye_w: u32, eye_h: u32,
     ) -> Result<()> {
         // 4:2:0 — UV plane at (w/2, h/2).
-        self.compose_sbs_to_biplanar(left_16, right_16, target, eye_w, eye_h, false)
+        self.compose_sbs_to_biplanar(left_16, right_16, target, eye_w, eye_h, SurfaceChroma::P010)
+    }
+
+    /// Both eyes into a 10-bit surface of the hardware encoder whose chroma
+    /// plane is laid out as `chroma` says (`target` from the matching
+    /// `create_*_encode_buffer`).
+    #[cfg(target_os = "macos")]
+    pub fn compose_sbs_to_surface(
+        &self,
+        left_16: &wgpu::Texture,
+        right_16: &wgpu::Texture,
+        target: &crate::interop_macos::EncodePixelBufferP010,
+        eye_w: u32, eye_h: u32,
+        chroma: SurfaceChroma,
+    ) -> Result<()> {
+        self.compose_sbs_to_biplanar(left_16, right_16, target, eye_w, eye_h, chroma)
+    }
+
+    /// One eye as the WHOLE frame (a single-eye source), into a surface
+    /// laid out as `chroma` says.
+    #[cfg(target_os = "macos")]
+    pub fn compose_eye_to_surface(
+        &self,
+        eye_16: &wgpu::Texture,
+        target: &crate::interop_macos::EncodePixelBufferP010,
+        eye_w: u32, eye_h: u32,
+        chroma: SurfaceChroma,
+    ) -> Result<()> {
+        self.compose_sbs_to_biplanar(eye_16, eye_16, target, eye_w, eye_h, chroma)
     }
 
     /// 4:2:2 variant: same Y plane, but the UV pass keeps FULL vertical
@@ -5462,7 +5530,7 @@ impl Device {
         target: &crate::interop_macos::EncodePixelBufferP010,
         eye_w: u32, eye_h: u32,
     ) -> Result<()> {
-        self.compose_sbs_to_biplanar(left_16, right_16, target, eye_w, eye_h, true)
+        self.compose_sbs_to_biplanar(left_16, right_16, target, eye_w, eye_h, SurfaceChroma::P210)
     }
 
     /// One eye as the WHOLE frame (a single-eye source): `target` is
@@ -5474,7 +5542,7 @@ impl Device {
         target: &crate::interop_macos::EncodePixelBufferP010,
         eye_w: u32, eye_h: u32,
     ) -> Result<()> {
-        self.compose_sbs_to_biplanar(eye_16, eye_16, target, eye_w, eye_h, false)
+        self.compose_sbs_to_biplanar(eye_16, eye_16, target, eye_w, eye_h, SurfaceChroma::P010)
     }
 
     /// 4:2:2 variant of [`Self::compose_eye_to_p010`] (the ProRes feed).
@@ -5485,7 +5553,7 @@ impl Device {
         target: &crate::interop_macos::EncodePixelBufferP010,
         eye_w: u32, eye_h: u32,
     ) -> Result<()> {
-        self.compose_sbs_to_biplanar(eye_16, eye_16, target, eye_w, eye_h, true)
+        self.compose_sbs_to_biplanar(eye_16, eye_16, target, eye_w, eye_h, SurfaceChroma::P210)
     }
 
     #[cfg(target_os = "macos")]
@@ -5495,7 +5563,7 @@ impl Device {
         right_16: &wgpu::Texture,
         target: &crate::interop_macos::EncodePixelBufferP010,
         eye_w: u32, eye_h: u32,
-        p210: bool,
+        chroma: SurfaceChroma,
     ) -> Result<()> {
         let l_v = left_16.create_view(&Default::default());
         let r_v = right_16.create_view(&Default::default());
@@ -5533,9 +5601,14 @@ impl Device {
         }
         // UV plane pass. P010: half res both axes (one thread per 2×2
         // block). P210: half res horizontally only (one thread per 2×1
-        // pair — full vertical chroma for ProRes 4:2:2).
+        // pair — full vertical chroma for ProRes 4:2:2). P410: full res
+        // (one thread a pixel, for ProRes 4444).
         {
-            let uv_pl = if p210 { &self.compose_sbs_p210_uv } else { &self.compose_sbs_p010_uv };
+            let uv_pl = match chroma {
+                SurfaceChroma::P010 => &self.compose_sbs_p010_uv,
+                SurfaceChroma::P210 => &self.compose_sbs_p210_uv,
+                SurfaceChroma::P410 => &self.compose_sbs_p410_uv,
+            };
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("p010_uv_bg"),
                 layout: &uv_pl.bind_group_layout,
@@ -5546,8 +5619,7 @@ impl Device {
                     wgpu::BindGroupEntry { binding: 3, resource: uni.as_entire_binding() },
                 ],
             });
-            let uv_w = out_w / 2;
-            let uv_h = if p210 { out_h } else { out_h / 2 };
+            let (uv_w, uv_h) = chroma.plane_size(out_w, out_h);
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("p010_uv_pass"), timestamp_writes: None,
             });

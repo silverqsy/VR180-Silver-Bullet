@@ -121,6 +121,26 @@ impl EncoderBackend {
     }
 }
 
+/// The first of the ProRes profiles (0..=5: Proxy, LT, Standard, HQ, 4444,
+/// 4444 XQ) whose frames hold a chroma sample for every pixel.
+pub const PRORES_FIRST_444: i32 = 4;
+
+/// The layout of the 10-bit surface a VideoToolbox encoder is fed on a Mac
+/// (`create_zero_copy_vt_*`), which is what the encoder is told to expect
+/// and what the export composes its frames into: P010 for HEVC Main10 (and
+/// for the MV-HEVC encoder); for ProRes, P210 (4:2:2) for the four 4:2:2
+/// profiles and P410 (4:4:4) for ProRes 4444. From a P210 surface the
+/// encoder writes a 4444 stream that holds the colour resolution of 4:2:2,
+/// with an alpha channel besides.
+pub fn wide_surface_chroma(backend: EncoderBackend, prores_profile: i32) -> crate::gpu::SurfaceChroma {
+    use crate::gpu::SurfaceChroma;
+    match backend {
+        EncoderBackend::ProResVideoToolbox if prores_profile >= PRORES_FIRST_444 => SurfaceChroma::P410,
+        EncoderBackend::ProResVideoToolbox => SurfaceChroma::P210,
+        _ => SurfaceChroma::P010,
+    }
+}
+
 /// One-shot H.265 encoder for `Rgba8`-style packed RGB8 frames.
 /// Backend is libx265 (cross-platform software) or hevc_videotoolbox
 /// (macOS hardware) — see `EncoderBackend`.
@@ -604,7 +624,7 @@ impl H265Encoder {
         // 4:2:2, which is no ProRes 4444.) A 4:4:4 encoder takes no planes
         // (`wants_yuv422p10` is false), so its frames come as packed 16-bit
         // RGB through swscale, chroma at full resolution.
-        let prores_ks_format = if prores_profile >= 4 {
+        let prores_ks_format = if prores_profile >= PRORES_FIRST_444 {
             ffmpeg::format::Pixel::YUV444P10LE
         } else {
             ffmpeg::format::Pixel::YUV422P10LE
@@ -2165,15 +2185,19 @@ impl H265Encoder {
             }
             let frames_ctx = (*f).data as *mut AVHWFramesContext;
             (*frames_ctx).format    = AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX;
-            (*frames_ctx).sw_format = if is_prores {
-                // ProRes is a ≥4:2:2 codec: feed P210 (10-bit 4:2:2) so
-                // the hardware engine gets full vertical chroma.
-                // (`prores_videotoolbox` lists p210le as supported.)
-                AVPixelFormat::AV_PIX_FMT_P210LE
-            } else if bit_depth == 10 {
-                AVPixelFormat::AV_PIX_FMT_P010LE
-            } else {
+            (*frames_ctx).sw_format = if bit_depth != 10 && !is_prores {
                 AVPixelFormat::AV_PIX_FMT_BGRA
+            } else {
+                // The surface the frames come on ([`wide_surface_chroma`]).
+                // ProRes is a ≥4:2:2 codec: P210 (10-bit 4:2:2) for the
+                // four 4:2:2 profiles, so the encoder gets full vertical
+                // chroma, and P410 (4:4:4) for 4444. (`prores_videotoolbox`
+                // lists p210le and p410le as supported.)
+                match wide_surface_chroma(backend, prores_profile) {
+                    crate::gpu::SurfaceChroma::P010 => AVPixelFormat::AV_PIX_FMT_P010LE,
+                    crate::gpu::SurfaceChroma::P210 => AVPixelFormat::AV_PIX_FMT_P210LE,
+                    crate::gpu::SurfaceChroma::P410 => AVPixelFormat::AV_PIX_FMT_P410LE,
+                }
             };
             (*frames_ctx).width     = w as i32;
             (*frames_ctx).height    = h as i32;
@@ -2397,6 +2421,143 @@ mod prores_surface_tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An eye of `w × h` whose columns take turns between two colours of
+    /// about one luma: colour detail a pixel wide.
+    fn striped_eye(gpu: &crate::gpu::Device, w: u32, h: u32) -> wgpu::Texture {
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("striped_eye"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let mut data = Vec::with_capacity((w * h * 8) as usize);
+        for i in 0..w * h {
+            let rgb: [u16; 3] = if (i % w) % 2 == 0 { [0xC000, 0x4000, 0x4000] } else { [0x4000, 0x6B29, 0x4000] };
+            for v in rgb.into_iter().chain([0xFFFF]) {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            &data,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 8), rows_per_image: Some(h) },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        texture
+    }
+
+    /// The first frame of a ProRes file, decoded: its pixel format, and the
+    /// mean of its Cr plane over the even and over the odd columns of the
+    /// left `eye_w` columns, in 10-bit codes.
+    fn cr_by_column(path: &Path, eye_w: usize) -> (ffmpeg::format::Pixel, f64, f64) {
+        let mut ictx = ffmpeg::format::input(path).unwrap();
+        let stream = ictx.streams().find(|s| s.parameters().medium() == ffmpeg::media::Type::Video).unwrap();
+        let index = stream.index();
+        let mut decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters()).unwrap().decoder().video().unwrap();
+        let mut frame = ffmpeg::frame::Video::empty();
+        for (s, packet) in ictx.packets() {
+            if s.index() != index { continue; }
+            decoder.send_packet(&packet).unwrap();
+            if decoder.receive_frame(&mut frame).is_ok() { break; }
+        }
+        assert!(frame.width() > 0, "no frame decoded");
+        let format = frame.format();
+        let depth = match format {
+            ffmpeg::format::Pixel::YUV422P10LE => 10,
+            ffmpeg::format::Pixel::YUV444P12LE | ffmpeg::format::Pixel::YUVA444P12LE => 12,
+            other => panic!("unexpected pixel format {other:?}"),
+        };
+        // Columns of the Cr plane that belong to the left eye, and how many pixels one of them stands for.
+        let across = if format == ffmpeg::format::Pixel::YUV422P10LE { 2 } else { 1 };
+        let (stride, data) = (frame.stride(2), frame.data(2));
+        let (mut sums, mut counts) = ([0f64; 2], [0f64; 2]);
+        for y in 0..frame.height() as usize {
+            for x in 0..eye_w / across {
+                let at = y * stride + 2 * x;
+                let v = u16::from_le_bytes([data[at], data[at + 1]]) as f64 / (1u32 << (depth - 10)) as f64;
+                sums[x % 2] += v;
+                counts[x % 2] += 1.0;
+            }
+        }
+        (format, sums[0] / counts[0], sums[1] / counts[1])
+    }
+
+    /// A 4444 file holds a colour sample for every pixel: the frame whose
+    /// colour changes from one column to the next comes back with that
+    /// change in it, and the file has no alpha channel. A 4:2:2 profile's
+    /// file holds the two colours of a pair as one. Each profile goes in
+    /// on the surface its encoder is fed ([`wide_surface_chroma`]).
+    #[test]
+    fn a_4444_file_holds_a_colour_sample_for_every_pixel() {
+        crate::decode::init();
+        let gpu = crate::gpu::Device::new().unwrap();
+        let dir = std::env::temp_dir().join(format!("vr180-prores-444-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (eye_w, eye_h) = (512u32, 256u32);
+        let (left, right) = (striped_eye(&gpu, eye_w, eye_h), striped_eye(&gpu, eye_w, eye_h));
+        // The two colours' Cr in 10-bit video range, and their mean.
+        let (even, odd) = (736.0f64, 443.4f64);
+        for (profile, tag) in [(3, "apch"), (4, "ap4h")] {
+            let out = dir.join(format!("{profile}.mov"));
+            let chroma = wide_surface_chroma(EncoderBackend::ProResVideoToolbox, profile);
+            let mut encoder = H265Encoder::create_zero_copy_vt_prores(&out, 2 * eye_w, eye_h, 30.0, profile).unwrap();
+            for _ in 0..2 {
+                let surface = crate::interop_macos::create_wide_encode_buffer(&gpu.device, 2 * eye_w, eye_h, chroma).unwrap();
+                assert_eq!((surface.uv_tex.width(), surface.uv_tex.height()), chroma.plane_size(2 * eye_w, eye_h), "profile {profile}");
+                gpu.compose_sbs_to_surface(&left, &right, &surface, eye_w, eye_h, chroma).unwrap();
+                encoder.encode_pixel_buffer_p010(&surface).unwrap();
+            }
+            encoder.finish().unwrap();
+            let got_tag = {
+                let ictx = ffmpeg::format::input(&out).unwrap();
+                let stream = ictx.streams().find(|s| s.parameters().medium() == ffmpeg::media::Type::Video).unwrap();
+                String::from_utf8_lossy(&unsafe { (*stream.parameters().as_ptr()).codec_tag }.to_le_bytes()).into_owned()
+            };
+            assert_eq!(got_tag, tag, "profile {profile}");
+            let (format, cr_even, cr_odd) = cr_by_column(&out, eye_w as usize);
+            if profile >= PRORES_FIRST_444 {
+                assert_eq!(chroma, crate::gpu::SurfaceChroma::P410);
+                assert_eq!(format, ffmpeg::format::Pixel::YUV444P12LE, "a 4444 file of the hardware encoder has no alpha channel");
+                assert!((cr_even - even).abs() < 3.0 && (cr_odd - odd).abs() < 3.0, "4444: Cr {cr_even:.1} and {cr_odd:.1}, the frame has {even} and {odd}");
+            } else {
+                assert_eq!(chroma, crate::gpu::SurfaceChroma::P210);
+                assert_eq!(format, ffmpeg::format::Pixel::YUV422P10LE);
+                let mean = 0.5 * (even + odd);
+                assert!((cr_even - mean).abs() < 3.0 && (cr_odd - mean).abs() < 3.0, "4:2:2: Cr {cr_even:.1} and {cr_odd:.1}, a pair's mean is {mean}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod surface_chroma_tests {
+    use super::*;
+    use crate::gpu::SurfaceChroma;
+
+    /// The surface a Mac's encoder is fed follows the codec and, for
+    /// ProRes, the profile: 4:2:2 for the four 4:2:2 profiles, a chroma
+    /// sample for every pixel from 4444 on.
+    #[test]
+    fn the_surface_follows_the_profile() {
+        for profile in 0..=3 {
+            assert_eq!(wide_surface_chroma(EncoderBackend::ProResVideoToolbox, profile), SurfaceChroma::P210, "profile {profile}");
+        }
+        for profile in [4, 5] {
+            assert_eq!(wide_surface_chroma(EncoderBackend::ProResVideoToolbox, profile), SurfaceChroma::P410, "profile {profile}");
+        }
+        // HEVC takes no profile of ProRes into account, whatever the field holds.
+        for profile in [-1, 0, 4] {
+            assert_eq!(wide_surface_chroma(EncoderBackend::VideoToolbox, profile), SurfaceChroma::P010);
+        }
+        assert_eq!(SurfaceChroma::P010.plane_size(8192, 4096), (4096, 2048));
+        assert_eq!(SurfaceChroma::P210.plane_size(8192, 4096), (4096, 4096));
+        assert_eq!(SurfaceChroma::P410.plane_size(8192, 4096), (8192, 4096));
     }
 }
 

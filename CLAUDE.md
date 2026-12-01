@@ -6653,7 +6653,8 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       - The changelog's section says so now. The info line of the
         zero-copy sink called a ProRes run "ProRes-VT (HW)" also when
         the software encoder took the frames: the "(HW)" is gone.
-    - **Seen on the way, not changed (2026-12-01).** A Mac's 4444 and
+    - **Seen on the way (2026-12-01; changed the same day, item 67).** A
+      Mac's 4444 and
       4444 XQ files come from the same 4:2:2 surfaces as the other four
       profiles (`FrameSink::WideSurface { p210 }` for every ProRes run).
       VideoToolbox writes 4:4:4 frames from them, and an alpha channel
@@ -6753,6 +6754,92 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       (`recorded_circle`) and `noise_of` one more argument: a literal or a
       call in Windows-only code would want them (none was found by the
       cross-check).
+
+67. **ProRes 4444 on a Mac from 4:4:4 surfaces; 4444 XQ no longer offered
+    (2026-12-01, Mac; UNRELEASED).** The user: make 4444 real 4:4:4, and
+    take XQ out.
+    - **What it was.** Every ProRes export of a Mac composes its frame
+      into a 10-bit surface that VideoToolbox encodes. That surface was
+      P210 (4:2:2) for every profile (`FrameSink::WideSurface { p210 }`),
+      4444 and 4444 XQ included: the encoder then writes 4:4:4 frames
+      whose colour has the resolution of 4:2:2, and an alpha channel of
+      16 bits that is opaque throughout.
+    - **Tried first with the FFmpeg command** (a frame whose columns take
+      turns between two colours of one luma, `prores_videotoolbox` at
+      4444): handed `p410le` the file is `yuv444p12le` and the columns
+      come back as they went in (Cr 737.0 and 442.9 for 736.0 and 443.4);
+      handed `p210le` it is `yuva444p12le` and every column has the mean
+      (589.8); handed `ayuv64le` the colour is whole and the alpha there.
+    - **Now.** `gpu::SurfaceChroma` (`P010`, `P210`, `P410`) names the
+      layout of the surface, and `encode::wide_surface_chroma(backend,
+      profile)` is the one rule for it: P010 for HEVC Main10 and the
+      MV-HEVC encoder, P210 for the four 4:2:2 profiles, P410 from 4444
+      on (`PRORES_FIRST_444`). `create_zero_copy_vt_impl` states that
+      layout as the encoder's `sw_format` (`p410le` for 4444) and the
+      three sinks compose into it (`FrameSink::WideSurface { chroma }`,
+      `encode_wide_surface`). New: `interop_macos::create_p410_encode_buffer`
+      (`x444`: both planes the size of the frame) with
+      `create_wide_encode_buffer` over the three layouts; the shader
+      `compose_sbs_p410_uv.wgsl` (a Cb/Cr pair for every pixel, nothing
+      averaged; the luma pass is the shared one);
+      `compose_sbs_to_surface` / `compose_eye_to_surface`. `prores_ks`,
+      where a Mac falls to it, takes 4:4:4 frames for 4444 already (item
+      65, the Windows bullet).
+    - **4444 XQ.** Gone from `ProResProfile` and from the menu, on both
+      systems (the enum and the menu are shared). A project or a session
+      saved with it reads as 4444 (`#[serde(alias = "P4444Xq")]`). The
+      pipeline still takes profile 5, from nothing in the app: the
+      encoders' own numbering, and the Windows tests of the six profiles
+      stand.
+    - **Checked, synthetic** (the frame with colour detail a pixel wide,
+      composed on the GPU and encoded as the export does): HQ gives the
+      pair's mean in both columns (Cr 590.0), 4444 the frame's own (736.0
+      and 443.0) at 3840 × 1920 and at 11520 × 5760 through the hardware
+      encoder, `yuv444p12le`, no alpha; at 13120 × 6560 and 16384 × 8192
+      through VideoToolbox's software encoder the same colour (735.7 and
+      443.0), and `yuva444p12le`: THE SOFTWARE ENCODER STILL WRITES THE
+      ALPHA CHANNEL. VideoToolbox has a property for leaving it out
+      (`kVTCompressionPropertyKey_PreserveAlphaChannel`); this FFmpeg
+      (8.0.1) does not set it and has no option for it.
+    - **Checked, real clips.** An X6 clip at 4096 × 2048, 20 frames, the
+      commit before against this: Proxy, LT, Standard and HQ are the SAME
+      FILE byte for byte; 4444 was `yuva444p12le`, 115.6 MB, and is
+      `yuv444p12le`, 103.9 MB, with the same sound packets. The finest
+      horizontal colour detail of a frame (a sample against the mean of
+      its two neighbours, 10-bit codes): Cb 0.308 and Cr 0.180 before,
+      which is what the HQ file has (0.316, 0.170); 0.440 and 0.230 now,
+      which is what `prores_ks` writes from 4:4:4 frames (0.410, 0.211).
+      Luma the same before and now (4.768). 4444 through each route: a
+      raw take (the portable sink), a `.360` clip (the cube-map export),
+      a single-eye clip (one eye as the frame), an Osmo clip, a lens
+      frame (its lens description in place), and an X6 Crop clip at
+      13120 × 6560 (the software encoder, alpha as said): `ap4h`, 4:4:4,
+      Rec.709 stated, every file decodes end to end.
+    - **Everything else.** Nine two-second exports with both builds: the
+      same sound packets, order of packets and decoded pictures; the
+      ProRes and libx265 files the same bytes. The six stored export
+      lists (26, 8, 31, 20, 19 and 46 lines), run with this change and
+      item 66's together: every line the checksum it had. The preview
+      lists were not run: neither change has a line a preview reaches.
+    - **Not done.** The menu in the app's window (not started). A 4444
+      file in an editing program. Speed on real footage: on the synthetic
+      frame the 4444 compose and encode ran at 87 frames a second at
+      3840 × 1920 against HQ's 96, and at 10.5 against 19.8 at
+      13120 × 6560 (the software encoder).
+    - **Tests** (pipeline 332, two new; gui 94).
+      `prores_surface_tests::a_4444_file_holds_a_colour_sample_for_every_pixel`
+      (macOS: the striped frame through the real compose and encoder at HQ
+      and 4444, the file decoded: the colour of each column, the pixel
+      format, the four letters), `surface_chroma_tests` (the rule by
+      profile, the chroma plane's size), and in the gui a saved XQ read as
+      4444.
+    - **WINDOWS.** XQ leaves the menu there too, and a saved XQ reads as
+      4444: a 4444 export, which Windows writes from 4:4:4 frames since
+      item 65. Shared code that changed: `FrameSink::WideSurface` holds a
+      `SurfaceChroma` in place of a flag (the arms that name it are
+      `unreachable!()` off a Mac), `gpu::Device` compiles one more shader
+      (unused off a Mac, as the P210 one was), `PRORES_FIRST_444` in the
+      rule for `prores_ks`'s frames. Not compiled there.
 
 27. **2.5.5 release (2026-11-07, Mac) — PUBLISHED: tag `v2.5.5` @ `90f11b7`
    (`gh release edit v2.5.5 --draft=false --latest`; assets = DMG + mac app

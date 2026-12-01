@@ -717,6 +717,8 @@ pub struct EncodePixelBufferP010 {
     /// P010 (`create_p010_encode_buffer*`): `(width/2, height/2)`.
     /// P210 (`create_p210_encode_buffer`): `(width/2, height)` — full
     /// vertical chroma for the ProRes-VT 4:2:2 feed.
+    /// P410 (`create_p410_encode_buffer`): `(width, height)`, for ProRes
+    /// 4444.
     pub uv_tex: wgpu::Texture,
     pub width: u32,
     pub height: u32,
@@ -931,6 +933,103 @@ pub fn create_p210_encode_buffer(
         uv_tex: uv_plane.texture,
         width, height,
     })
+}
+
+// ─── P410 encode buffer (10-bit semi-planar 4:4:4) ─────────────────
+//
+// FourCC `x444` = kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange.
+// The same two planes again, the UV plane at the FULL size of the frame:
+// a Cb/Cr pair for every pixel. What VideoToolbox's ProRes encoder is fed
+// for ProRes 4444: from a P210 surface it writes a 4:4:4 stream whose
+// colour has the resolution of 4:2:2 (and an alpha channel besides, which
+// it does not write from this one).
+const K_CV_PIXEL_FORMAT_TYPE_444_YPCBCR_10_BIPLANAR_VIDEORANGE: u32 =
+    u32::from_be_bytes(*b"x444");
+
+/// Create an IOSurface-backed **P410** CVPixelBuffer (video-range 4:4:4)
+/// and wrap each plane as a wgpu storage texture, in the carrier the P010
+/// and P210 paths use: the UV plane texture is `(width, height)`.
+pub fn create_p410_encode_buffer(
+    device: &wgpu::Device,
+    width: u32, height: u32,
+) -> Result<EncodePixelBufferP010> {
+    let attrs = unsafe { build_iosurface_attrs() };
+    let mut pb: CVPixelBufferRef = std::ptr::null_mut();
+    let ret = unsafe {
+        CVPixelBufferCreate(
+            std::ptr::null(),
+            width as usize,
+            height as usize,
+            K_CV_PIXEL_FORMAT_TYPE_444_YPCBCR_10_BIPLANAR_VIDEORANGE,
+            attrs as CFDictionaryRef,
+            &mut pb,
+        )
+    };
+    unsafe { CFRelease(attrs as CFTypeRef); }
+    if ret != 0 || pb.is_null() {
+        return Err(Error::Wgpu(format!(
+            "CVPixelBufferCreate P410 returned {ret} (pb={:?})", pb
+        )));
+    }
+    let pixel_buffer = unsafe { RetainedCVPixelBuffer::from_create_rule(pb) };
+    let raw_io = unsafe { CVPixelBufferGetIOSurface(pixel_buffer.as_raw()) };
+    if raw_io.is_null() {
+        return Err(Error::Wgpu(
+            "P410 CVPixelBuffer has no IOSurface backing".into()
+        ));
+    }
+    let iosurface = unsafe { RetainedIOSurface::retain(raw_io) };
+
+    let plane_count = unsafe { IOSurfaceGetPlaneCount(iosurface.as_raw()) };
+    if plane_count < 2 {
+        return Err(Error::Wgpu(format!(
+            "P410 IOSurface has {plane_count} planes, expected 2"
+        )));
+    }
+    let p0_w = iosurface.plane_width(0) as u32;
+    let p0_h = iosurface.plane_height(0) as u32;
+    let p1_w = iosurface.plane_width(1) as u32;
+    let p1_h = iosurface.plane_height(1) as u32;
+    if p0_w != width || p0_h != height || p1_w != width || p1_h != height {
+        return Err(Error::Wgpu(format!(
+            "P410 plane geometry mismatch: Y={p0_w}×{p0_h}, UV={p1_w}×{p1_h} (expect {width}×{height} for both)"
+        )));
+    }
+
+    let y_plane = wgpu_texture_from_iosurface_plane(
+        device, iosurface.clone(), 0,
+        metal::MTLPixelFormat::R16Unorm,
+        wgpu::TextureFormat::R16Unorm,
+        width, height, "p410_y_plane",
+    )?;
+    let uv_plane = wgpu_texture_from_iosurface_plane(
+        device, iosurface.clone(), 1,
+        metal::MTLPixelFormat::RG16Unorm,
+        wgpu::TextureFormat::Rg16Unorm,
+        width, height, "p410_uv_plane",
+    )?;
+
+    Ok(EncodePixelBufferP010 {
+        pixel_buffer, iosurface,
+        y_tex: y_plane.texture,
+        uv_tex: uv_plane.texture,
+        width, height,
+    })
+}
+
+/// A 10-bit encode surface (video range) whose chroma plane is laid out as
+/// `chroma` says: [`create_p010_encode_buffer`],
+/// [`create_p210_encode_buffer`] or [`create_p410_encode_buffer`].
+pub fn create_wide_encode_buffer(
+    device: &wgpu::Device,
+    width: u32, height: u32,
+    chroma: crate::gpu::SurfaceChroma,
+) -> Result<EncodePixelBufferP010> {
+    match chroma {
+        crate::gpu::SurfaceChroma::P010 => create_p010_encode_buffer(device, width, height),
+        crate::gpu::SurfaceChroma::P210 => create_p210_encode_buffer(device, width, height),
+        crate::gpu::SurfaceChroma::P410 => create_p410_encode_buffer(device, width, height),
+    }
 }
 
 impl Clone for RetainedIOSurface {

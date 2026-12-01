@@ -10,12 +10,12 @@
 //! in this MVP — they're queued for follow-up phases. The output is
 //! a single H.265 `.mp4` / `.mov` file with no audio.
 
-use crate::encode::{EncoderBackend, ExportEncoder, H265Encoder};
+use crate::encode::{wide_surface_chroma, EncoderBackend, ExportEncoder, H265Encoder};
 use crate::fisheye_decode::{
     BrawFisheyeIter, DualStreamFisheyeIter, FisheyePair, FisheyePairIter,
     SbsFisheyeIter, SegmentedFisheyeIter,
 };
-use crate::gpu::{ColorStackPlan, Device, EquirectRotation, FisheyeCalib, EyeMatchFrame};
+use crate::gpu::{ColorStackPlan, Device, EquirectRotation, FisheyeCalib, EyeMatchFrame, SurfaceChroma};
 use crate::render::EyeJob;
 use crate::source_kind::SourceKind;
 use crate::{Error, Result};
@@ -154,7 +154,8 @@ pub struct FisheyeExportConfig {
     /// fisheye export so gradient regions (sky, shadows) keep
     /// gradation.
     pub bit_depth: u8,
-    /// ProRes profile (0..=5: Proxy / LT / Standard / HQ / 4444 / 4444 XQ).
+    /// ProRes profile (0..=5: Proxy / LT / Standard / HQ / 4444 / 4444 XQ;
+    /// the app offers the first five).
     /// Ignored unless `encoder` is a ProRes backend.
     pub prores_profile: i32,
     /// Inject APMP (Apple Projected Media Profile) metadata for
@@ -873,9 +874,10 @@ fn single_eye_source(cfg: &FisheyeExportConfig) -> bool {
 }
 
 /// A frame's two eyes into the hardware encoder as a 10-bit surface (macOS):
-/// composed into a new one of the encoder's layout (P210, true 4:2:2, for
-/// ProRes; P010 for HEVC Main10) and handed over `copies` times. `mono`:
-/// the left eye alone is the frame. Returns once the surface is written.
+/// composed into a new one of the encoder's layout (`chroma`: P210, true
+/// 4:2:2, for ProRes, P410 for ProRes 4444; P010 for HEVC Main10) and handed
+/// over `copies` times. `mono`: the left eye alone is the frame. Returns
+/// once the surface is written.
 #[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 fn encode_wide_surface(
@@ -886,19 +888,14 @@ fn encode_wide_surface(
     eye_w: u32, eye_h: u32,
     sbs_w: u32, sbs_h: u32,
     mono: bool,
-    p210: bool,
+    chroma: SurfaceChroma,
     copies: u64,
 ) -> Result<()> {
-    let surface = if p210 {
-        crate::interop_macos::create_p210_encode_buffer(&pipeline.device, sbs_w, sbs_h)?
+    let surface = crate::interop_macos::create_wide_encode_buffer(&pipeline.device, sbs_w, sbs_h, chroma)?;
+    if mono {
+        pipeline.compose_eye_to_surface(left, &surface, eye_w, eye_h, chroma)?;
     } else {
-        crate::interop_macos::create_p010_encode_buffer(&pipeline.device, sbs_w, sbs_h)?
-    };
-    match (mono, p210) {
-        (true, true) => pipeline.compose_eye_to_p210(left, &surface, eye_w, eye_h)?,
-        (true, false) => pipeline.compose_eye_to_p010(left, &surface, eye_w, eye_h)?,
-        (false, true) => pipeline.compose_sbs_to_p210(left, right, &surface, eye_w, eye_h)?,
-        (false, false) => pipeline.compose_sbs_to_p010(left, right, &surface, eye_w, eye_h)?,
+        pipeline.compose_sbs_to_surface(left, right, &surface, eye_w, eye_h, chroma)?;
     }
     for _ in 0..copies {
         encoder.encode_pixel_buffer_p010(&surface)?;
@@ -2329,9 +2326,11 @@ fn export_fisheye_inner(
 enum FrameSink {
     /// An 8-bit BGRA surface of the hardware encoder (macOS).
     BgraSurface,
-    /// A 10-bit surface of the hardware encoder (macOS): P210 (true 4:2:2)
-    /// for ProRes, P010 for HEVC Main10 and for the MV-HEVC encoder.
-    WideSurface { p210: bool },
+    /// A 10-bit surface of the hardware encoder (macOS), laid out as the
+    /// encoder takes it ([`wide_surface_chroma`]): P210 (true 4:2:2) for
+    /// ProRes, P410 (4:4:4) for ProRes 4444, P010 for HEVC Main10 and for
+    /// the MV-HEVC encoder.
+    WideSurface { chroma: SurfaceChroma },
     /// Read back from the GPU and handed to the encoder as packed RGB, at
     /// the export's bit depth.
     Readback,
@@ -2843,7 +2842,7 @@ fn open_portable_sink(
     if cfg.spatial.is_some() {
         tracing::info!("fisheye_export: P010 IOSurface → MV-HEVC (spatial video)");
     } else if use_zero_copy_p010 && is_prores_vt {
-        tracing::info!("fisheye_export: zero-copy P210 IOSurface → VT (ProRes)");
+        tracing::info!("fisheye_export: zero-copy {} IOSurface → VT (ProRes)", wide_surface_chroma(cfg.encoder, cfg.prores_profile).describe());
     } else if use_zero_copy_p010 {
         tracing::info!("fisheye_export: zero-copy P010 IOSurface → VT (Main10)");
     } else if use_zero_copy_bgra {
@@ -2865,7 +2864,8 @@ fn open_portable_sink(
     let sink = if use_zero_copy_bgra {
         FrameSink::BgraSurface
     } else if use_zero_copy_p010 {
-        FrameSink::WideSurface { p210: is_prores_vt }
+        // (The encoder that opened is VideoToolbox's: a fallback left this arm.)
+        FrameSink::WideSurface { chroma: wide_surface_chroma(cfg.encoder, cfg.prores_profile) }
     } else {
         FrameSink::Readback
     };
@@ -2902,6 +2902,7 @@ fn open_zero_copy_sink(
             enc_out, sbs_w, sbs_h, cfg.fps, cfg.bitrate_kbps,
         )?.into()
     };
+    let prores_surface = format!("{} IOSurface → ProRes-VT", wide_surface_chroma(cfg.encoder, cfg.prores_profile).describe());
     tracing::info!(
         "fisheye_export (zero-copy): P010 IOSurface decode → {} encode, \
          no CPU bounce on the decode side; per-row RS = {}",
@@ -2909,7 +2910,7 @@ fn open_zero_copy_sink(
         // VideoToolbox's hardware engine, or its software encoder for a
         // frame the engine does not take (`create_zero_copy_vt_prores` logs
         // which).
-        else if is_prores { "P210 IOSurface (4:2:2) → ProRes-VT" }
+        else if is_prores { prores_surface.as_str() }
         else if cfg.bit_depth == 10 { "P010 IOSurface (Main10)" }
         else { "BGRA IOSurface (Main, 8-bit)" },
         match readout_s {
@@ -2917,7 +2918,7 @@ fn open_zero_copy_sink(
             None => "off".to_string(),
         }
     );
-    Ok((encoder, if ten_bit { FrameSink::WideSurface { p210: is_prores } } else { FrameSink::BgraSurface }))
+    Ok((encoder, if ten_bit { FrameSink::WideSurface { chroma: wide_surface_chroma(cfg.encoder, cfg.prores_profile) } } else { FrameSink::BgraSurface }))
 }
 
 /// The per-row rolling-shutter correction of an export: on whenever a source
@@ -3187,7 +3188,7 @@ fn run_fisheye_frames<F: FrameFeed>(
                 #[cfg(not(target_os = "macos"))]
                 { let _ = (&identity_plan, &job); unreachable!(); }
             }
-            FrameSink::WideSurface { p210 } => {
+            FrameSink::WideSurface { chroma } => {
                 // The hardware encoder's 10-bit surface (macOS): projected
                 // and graded at 16 bits, both planes written by the GPU.
                 #[cfg(target_os = "macos")]
@@ -3199,11 +3200,11 @@ fn run_fisheye_frames<F: FrameFeed>(
                     )?;
                     encode_wide_surface(
                         pipeline, &mut encoder, &left, &right, cfg.eye_w, cfg.eye_h, sbs_w, sbs_h,
-                        mono, p210, fill.copies(),
+                        mono, chroma, fill.copies(),
                     )?;
                 }
                 #[cfg(not(target_os = "macos"))]
-                { let _ = (&identity_plan, &job, p210); unreachable!(); }
+                { let _ = (&identity_plan, &job, chroma); unreachable!(); }
             }
             FrameSink::Readback if cfg.bit_depth == 10 || wide_only => {
                 // 10-bit readback: 16-bit projection and grade on the GPU,
@@ -4035,12 +4036,12 @@ fn run_eac_frames<F: EacFeed>(
                 #[cfg(not(target_os = "macos"))]
                 { let _ = &job; unreachable!(); }
             }
-            FrameSink::WideSurface { p210 } => {
+            FrameSink::WideSurface { chroma } => {
                 // The 16-bit chain end to end (a 10-bit stream's 10 bits
                 // survive into the cross and the eye), each eye graded (a
                 // no-op for an identity plan), then composed into the
-                // encoder's surface: P210 (true 4:2:2) for ProRes, P010 for
-                // HEVC Main10.
+                // encoder's surface: P210 (true 4:2:2) for ProRes, P410
+                // for ProRes 4444, P010 for HEVC Main10.
                 #[cfg(target_os = "macos")]
                 {
                     let (left, right) = frame.project_16(pipeline, &job)
@@ -4053,11 +4054,11 @@ fn run_eac_frames<F: EacFeed>(
                     let r_final = right_g.as_ref().unwrap_or(&right);
                     encode_wide_surface(
                         pipeline, &mut encoder, l_final, r_final, cfg.eye_w, cfg.eye_h, sbs_w, sbs_h,
-                        false, p210, 1,
+                        false, chroma, 1,
                     )?;
                 }
                 #[cfg(not(target_os = "macos"))]
-                { let _ = (&job, p210); unreachable!(); }
+                { let _ = (&job, chroma); unreachable!(); }
             }
             FrameSink::Readback if wide_readback => {
                 // The 16-bit chain on the GPU (a 10-bit stream's 10 bits
@@ -4198,15 +4199,16 @@ fn export_eac_zerocopy_vt(
                 H265Encoder::create_zero_copy_vt(
                     video_tmp, sbs_w, sbs_h, cfg.fps, cfg.bitrate_kbps)?.into()
             };
+            let prores_surface = format!("ProRes-VT {}", wide_surface_chroma(cfg.encoder, cfg.prores_profile).describe());
             tracing::info!(
                 "export_eac (zc): VT zero-copy ENGAGED — {} ({}x{}, trim {}..{}, audio {})",
                 if cfg.spatial.is_some() { "MV-HEVC Main10 P010 (spatial video)" }
-                else if is_prores_vt { "ProRes-VT P210 (4:2:2)" } else if ten_bit { "HEVC Main10 P010" } else { "HEVC Main BGRA" },
+                else if is_prores_vt { prores_surface.as_str() } else if ten_bit { "HEVC Main10 P010" } else { "HEVC Main BGRA" },
                 sbs_w, sbs_h, span.trim_in_frame,
                 span.trim_out_frame.map(|f| f.to_string()).unwrap_or_else(|| "end".into()),
                 if span.one_pass { "one-pass inline" } else { "two-pass finalize" },
             );
-            Ok((encoder, if ten_bit { FrameSink::WideSurface { p210: is_prores_vt } } else { FrameSink::BgraSurface }))
+            Ok((encoder, if ten_bit { FrameSink::WideSurface { chroma: wide_surface_chroma(cfg.encoder, cfg.prores_profile) } } else { FrameSink::BgraSurface }))
         },
         progress_cb, &cancel,
     )

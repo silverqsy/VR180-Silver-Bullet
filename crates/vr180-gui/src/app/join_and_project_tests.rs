@@ -404,4 +404,12 @@ fn the_export_choices_are_kept_with_a_project() {
     // A file from before a choice existed: that choice is the default's.
     let old: ExportOptions = serde_json::from_str(r#"{ "codec": "ProRes", "h265_bitrate_mbps": 80 }"#).unwrap();
     assert_eq!(old, ExportOptions { codec: ExportCodec::ProRes, h265_bitrate_mbps: 80, ..Default::default() });
+    // A file saved with a profile that is no longer offered: the one nearest to it.
+    let xq: ExportOptions = serde_json::from_str(r#"{ "codec": "ProRes", "prores_profile": "P4444Xq" }"#).unwrap();
+    assert_eq!(xq.prores_profile, ProResProfile::P4444);
+    assert_eq!(serde_json::to_string(&xq.prores_profile).unwrap(), r#""P4444""#);
+    // The five profiles by the numbers the encoders know them by, and their names in the menu.
+    let all = [ProResProfile::Proxy, ProResProfile::Lt, ProResProfile::Standard, ProResProfile::Hq, ProResProfile::P4444];
+    assert_eq!(all.map(|p| p as i32), [0, 1, 2, 3, 4]);
+    assert_eq!(all.map(|p| p.label()), ["Proxy", "LT", "Standard", "HQ", "4444"]);
 }

@@ -389,12 +389,9 @@ impl App {
             ),
             ExportCodec::ProRes => {
                 // The encoder ignores bitrate for ProRes but the config
-                // field is non-optional — pass a sane default.
-                let pix_is_12bit = matches!(
-                    opts.prores_profile,
-                    ProResProfile::P4444 | ProResProfile::P4444Xq,
-                );
-                (0, if pix_is_12bit { 10 } else { 10 })
+                // field is non-optional — pass a sane default. The frames
+                // are 10-bit for every profile.
+                (0, 10)
             }
         };
 

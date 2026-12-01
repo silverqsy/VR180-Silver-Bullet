@@ -367,7 +367,7 @@ as before.
   4444 XQ all wrote the same file (also in 2.6.0). Each writes its own
   now. An export at the default, Standard, is about a
   third smaller than the same export from an earlier version; pick HQ
-  for what those wrote. 4444 and 4444 XQ are written from frames with
+  for what those wrote. 4444 is written from frames with
   full-resolution colour.
 - **A ProRes file states its colours.** The picture in a ProRes export
   was Rec. 709 in video range, as an H.265 export's is, but the file did
@@ -377,6 +377,21 @@ as before.
 
 Both hold on a Mac as well for a frame that neither of Apple's ProRes
 encoders takes.
+
+### ProRes 4444
+
+- **On a Mac, a 4444 file holds a colour sample for every pixel.** The
+  frames handed to Apple's ProRes encoder were 4:2:2 for every profile,
+  so a 4444 export held the colour resolution of a 4:2:2 one in a larger
+  file, with an alpha channel in it that was opaque throughout (also in
+  2.6.0). A 4444 export now hands the encoder 4:4:4 frames. Colour
+  detail a pixel wide comes back from the file as it went in, and the
+  file has no alpha channel. A frame larger than the hardware encoder
+  takes goes to Apple's software encoder, which holds the same colour
+  and still writes the channel. Proxy, LT, Standard and HQ write the
+  files they wrote, byte for byte.
+- **ProRes 4444 XQ is no longer offered**, on a Mac or on Windows. A
+  project or a session saved with it exports 4444.
 
 ## 2.6.0 — 2026-11-24
 

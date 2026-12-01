@@ -446,14 +446,17 @@ impl ExportCodec {
 }
 
 /// ProRes profiles. Numbers match ffmpeg's `-profile:v N`.
+///
+/// 4444 XQ (5) is no longer one of them: a project or a session saved with
+/// it reads as 4444, the profile nearest to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum ProResProfile {
     Proxy = 0,
     Lt = 1,
     Standard = 2,
     Hq = 3,
+    #[serde(alias = "P4444Xq")]
     P4444 = 4,
-    P4444Xq = 5,
 }
 
 impl ProResProfile {
@@ -464,7 +467,6 @@ impl ProResProfile {
             ProResProfile::Standard => "Standard",
             ProResProfile::Hq       => "HQ",
             ProResProfile::P4444    => "4444",
-            ProResProfile::P4444Xq  => "4444 XQ",
         }
     }
 }
@@ -1128,7 +1130,7 @@ impl App {
                     .width(220.0)
                     .show_ui(ui, |ui| {
                         use ProResProfile::*;
-                        for p in [Proxy, Lt, Standard, Hq, P4444, P4444Xq] {
+                        for p in [Proxy, Lt, Standard, Hq, P4444] {
                             ui.selectable_value(&mut opts.prores_profile, p, p.label());
                         }
                     });
