@@ -6695,7 +6695,9 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       around each channel's centre to one value before the frame was
       stored (`clip.json` → `image_circle_mask`: `enabled`, `radius_px`,
       `centers_xy_px` in the order of `eyes`, `outside_code`). It is read
-      when it is on and whole, and a take of two channels. In the two
+      when it is on and whole, and a take of two channels. (A record that
+      does not say whether it is on is read as well, since the Windows
+      bullet below.) In the two
       frames at hand: radius 2009, and all of the 15.9 % of each eye's
       samples outside it are 64, the black level; just inside the edge
       there is picture. That is a smaller circle than the app's own
@@ -6754,6 +6756,116 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       (`recorded_circle`) and `noise_of` one more argument: a literal or a
       call in Windows-only code would want them (none was found by the
       cross-check).
+    - **WINDOWS (2026-12-01, Windows box, RTX 4090; this item and item
+      67).** Pulled `453a795` → `17e073b`. It builds as pushed, the local
+      harnesses with it. Tests: braw 6, core 63, fisheye 94, gui 96,
+      pipeline 343 of 344 with the GPU ones (the one is the fingerprint
+      tool); on D3D12 342 of 344 (the lens frame's outermost pixels, as
+      before). One change, in shared code: "A circle stated without
+      `enabled`", below.
+      - **Nothing that was there moved.** The 61 exports of the A/B set
+        are byte-identical per stream to the stored set, with the same 38
+        engagements of a fast arm; the 44 preview-probe cases print the
+        stored lines. The capture reader of the build before and this
+        one over 50 takes on the share (29 at 30 fps, 2 at 50, 19 at 60;
+        every layout): the same pairs, stamps and samples of the first,
+        middle and last pair of each. Lossy archive copies of a stretch
+        of three takes that state no circle (3840² at 60 and at 50, a
+        6000² frame at the sensor's own pixels; `hevc_nvenc`) are the
+        same files byte for byte from the build before, the build as
+        pushed and the build with the change.
+      - **The two frames.** One frame of each kind was at hand here as
+        well, with the small files of the take it came from. The
+        reader's samples have the SHA-256 stated for each pair and are
+        the pixels of the two DNGs that came with it; the build before
+        refuses both ("unsupported signature"). The camera original DNGs
+        written of each state the pattern, the levels, the colour matrix
+        and the neutral the frame's own DNG states.
+      - **Takes made from them** (120 pairs each, two seconds: the frame
+        repeated with the request numbers, the stamps and the order in
+        the file of a stretch of the take it came from; one record one
+        place late in the first, one four places late in the second).
+        The take's own list gives the pairs of a walk: 120 in request
+        order, none missing, 59.940 fps, the late record decoded from
+        its own place. 18 exports, none failed: the plane feed and NVENC
+        (read ahead and read in line the same bytes, two of two),
+        libx265, ProRes, lens frame, reframed view, 8192 × 4096, D3D12;
+        60000/1001 with one pts step, stereo sound, readout 14.6 ms and
+        the shutter from the take. An archive copy that keeps every
+        sample: each of the 768 million samples inside the picture is
+        the take's, 2.63 to 1.77 and 3.30 to 2.36 bits a pixel, read
+        back in 9.8 and 9.3 ms a pair. A lossy copy opens and is read
+        back by the card's decoder (32 and 28 ms a pair); its noise says
+        nothing, every frame being one frame. In the app the second take
+        opens as "Insta360 X6 raw video", 3840 × 3840 at 59.940, 120
+        frames, none dropped; it plays, and Export selected writes
+        8192 × 4096 through NVENC (120 frames, stereo sound).
+      - **Whole takes of a later camera build**, eight on the share:
+        3840² at 60, 50 and 30, the 10-bit 3840², 5120², 5504² with a
+        record for each eye, 5760² and 6000² scaled. Each one's own list
+        gives the pairs of a walk, 5972 in all; three of them have the
+        list with a row a record and a mask of its eyes, which had run on
+        Windows in unit tests alone (item 61). Sampled pairs of each
+        decode. The 5504² take, the frame item 61 had none of here:
+        a half-equirect and a lens frame export, upright, black outside
+        the frame.
+      - **Real takes that state a circle** (the item had none): seven on
+        the share. A 5760² and a 6000² one of the later build state it
+        with `enabled: true`; five 6000² ones of 2026-11-28 state it with
+        no `enabled` at all. In the first pair of every one of them, both
+        eyes, EVERY sample outside the stated circle is 64 (19.5 % of a
+        5760² frame, 18.8 % of a 6000² one), and of the samples in the
+        pixel inside its edge 15 to 50 % are. Lossy copies of 16 pairs at
+        1 bit a pixel (`hevc_nvenc`), the build before | as pushed | with
+        the change: the noise at black (`b`), the error of the samples
+        inside the picture, the bits a pixel the copy comes to.
+        - 5760², on: `b` 0.00 | 0.27 | 0.27; 0.56 | 0.52 | 0.52 values
+          rms (worst 45 | 38 | 38); 1.09 | 1.07 | 1.07.
+        - 6000², on: 0.00 | 0.25 | 0.25; 0.62 | 0.51 | 0.51 (worst 31 |
+          17 | 17); 0.97 | 1.11 | 1.11.
+        - 6000², no `enabled`: 0.00 | 0.00 | 0.35; 0.66 | 0.66 | 0.57
+          (worst 20 | 20 | 16); 1.03 | 1.03 | 0.99. As pushed, its copy
+          is the file of the build before.
+      - **A circle stated without `enabled` is on** (`RecordedCircle::
+        of_clip`, shared code). The record of those five takes says
+        where the circle is and what value lies outside it, and not
+        whether it is on; their frames are black outside it all the
+        same, and the reader went by a record only where it said
+        `enabled: true`. A record that does not say is on now; `false`,
+        or anything that is not `true`, is off as before. Read for a
+        take whose frames it was not applied to, a circle would only
+        have the noise measured inside it. The test has the three cases.
+      - **The two centres a take states are each other's.** A take lists
+        CAM0's centre first. It is the principal point of the lens
+        string's FIRST entry at the take's frame, to a thousandth of a
+        pixel, and CAM1's is the second's; the app gives channel 0 the
+        second entry, as in the camera's own video files. Which of the
+        two holds, measured: the stereo alignment (`measure_stereo_align`,
+        offsets at zero) on four outdoor takes of that camera, with the
+        records as the app has them | exchanged (a switch in a local
+        build): residual 0.052° | 0.210° (3840² at 60), 0.044° | 0.193°
+        (5760² at the sensor's own pixels), 0.149° | 0.190° (5760²
+        scaled), 0.125° | 0.194° (6000² scaled); yaw between the eyes
+        0.00° to 0.09° | 0.6° to 1.1°. In a take of the later build near
+        things lie further left in the right eye, so its channels are
+        the sensors they were. The app's records are right. So the
+        circle a camera draws lies off its lens's centre by the distance
+        between the two principal points: 5.7 px on a 3840² frame, 14.4
+        px on a 5760² one, 13.6 and 16.9 px on a 6000² one (whose stated
+        centres are 1.9 px each way from the principal points besides:
+        the frame's origin taken as 158.5 where it is 156, item 47). It
+        still lies inside the app's own circle everywhere (2009 + 5.7 of
+        2064, 2921 + 14.4 of 3002, 3060 + 16.9 of 3145), and the one
+        thing that goes by the stated centres, `noise_of`, wants where
+        the black is, which is where the take says. Nothing was changed
+        for it. (Three indoor takes give residuals of 0.4° to 0.7° either
+        way: near things, no verdict from those.)
+      - **MAC SIDE.** `RecordedCircle::of_clip` in `x6b.rs`: one line and
+        the test's cases. On a Mac a lossy archive copy of a take that
+        states a circle without `enabled` changes (its noise is measured
+        inside the circle); nothing else does. The local export harness
+        here has an `align` mode since (`VR180_MODE=align` prints
+        `measure_stereo_align`'s result).
 
 67. **ProRes 4444 on a Mac from 4:4:4 surfaces; 4444 XQ no longer offered
     (2026-12-01, Mac; UNRELEASED).** The user: make 4444 real 4:4:4, and
@@ -6840,6 +6952,18 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       `unreachable!()` off a Mac), `gpu::Device` compiles one more shader
       (unused off a Mac, as the P210 one was), `PRORES_FIRST_444` in the
       rule for `prores_ks`'s frames. Not compiled there.
+    - **WINDOWS (2026-12-01, Windows box, RTX 4090).** With item 66's
+      pull: its Windows bullet has the build, the tests and the stored
+      sets. The new shader compiles on Vulkan and on D3D12 (every device
+      makes it: the tests on both, exports on both, no error from the
+      GPU). The six ProRes profiles through the GPU encoder and through
+      the CPU one (the local harness still asks for profile 5): twelve
+      files, each the same bytes as before the pull. In the app the menu
+      lists Proxy, LT, Standard, HQ and 4444. A session saved with 4444
+      XQ shows 4444 in the export bar and in Export format, and Export
+      selected writes `ap4h`, 4:4:4, Rec.709 stated in the box and in
+      the stream, with its projection boxes and its sound (a `.360`
+      clip, 8192 × 4096, 45 frames in 5.7 s through `prores_ks_vulkan`).
 
 27. **2.5.5 release (2026-11-07, Mac) — PUBLISHED: tag `v2.5.5` @ `90f11b7`
    (`gh release edit v2.5.5 --draft=false --latest`; assets = DMG + mac app
