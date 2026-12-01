@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.6.1 — 2026-12-01
 
 ### Insta360 X6: an archive copy of a raw take
 
