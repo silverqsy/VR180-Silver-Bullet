@@ -6662,6 +6662,98 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       the colour resolution of 4:2:2, where a Windows export holds 4:4:4
       since the range above.
 
+66. **Raw takes: two more kinds of 60 fps take, and the circle a camera
+    makes black outside of (2026-12-01, Mac; UNRELEASED).** A 3840 × 3840
+    paired take set to 60 fps was read with one of two tables, each under
+    its own signature (`X6QBLK05`, `X6QBLK0B`). Takes of two more kinds
+    were refused, both with "unsupported signature … at 60 fps".
+    - **A later table of 60 fps, signature `X6Q6D128`**
+      (`Profile::FineDark60`): the table of `Raised60` from 128 up, and
+      every fourth value below 128 where that one has every eighth (313
+      levels for its 297). Nothing else of a record differs. It is the
+      LAST of `Profile::ALL`, after `Archive`: a kept pair list and an
+      archive copy name a profile by its place there.
+    - **A 60 fps take recorded with the table of the 50 fps takes**,
+      under that table's signature (`X6M50AB2`). The reader held a
+      signature to ONE frame rate setting (`Profile::records`), so that
+      signature in a take set to 60 was an error. `Raised50` now belongs
+      to 50 and to 60; the earlier 50 fps table (`X6M50ABC`) to 50 alone.
+      Nothing in the app takes a frame rate or a timing from a signature:
+      the rate is the take's `fps_setting` (`nominal_fps`), the readout
+      its sensor record's (`read_sensor_readout`: 14.556 ms on both
+      kinds, the 60 fps mode's), the shutter its exposure list's.
+    - **Order in the file: nothing to change.** In the two takes these
+      frames come from, a record lies later in the file than its request
+      number's turn about every 900 records: one place late in one take,
+      up to four places in the other. Pairs are listed by request, from
+      the take's list or from a walk (`sort_by_key` in both), and a
+      missing frame is a request of the window that has no record, so
+      such a take is whole and in order.
+    - **The circle (`x6b::RecordedCircle`, `Take::recorded_circle`).** A
+      take may state that the camera set every sample outside a circle
+      around each channel's centre to one value before the frame was
+      stored (`clip.json` → `image_circle_mask`: `enabled`, `radius_px`,
+      `centers_xy_px` in the order of `eyes`, `outside_code`). It is read
+      when it is on and whole, and a take of two channels. In the two
+      frames at hand: radius 2009, and all of the 15.9 % of each eye's
+      samples outside it are 64, the black level; just inside the edge
+      there is picture. That is a smaller circle than the app's own
+      (`IMAGE_CIRCLE`, 2064 px on this frame): the camera's edge cuts the
+      rim where the picture fades out.
+      - To the decoder those samples are samples. The one consumer that
+        was led astray is `raw_archive::noise_of`, by which a lossy
+        archive copy lays out its codes: it takes the flattest samples of
+        every level from two frames that follow each other, and samples
+        that are the same in every frame come first. Measured on two
+        frames of a 50 fps take that states no circle: the noise at black
+        (`b`) 0.88 as recorded; 0.026, the floor, with the samples outside
+        2009 px set to 64; 1.57 measured inside the circle, set or not.
+        `noise_of` takes the take's circle now and looks inside it
+        (three pixels in from the edge: its neighbours are two away). A
+        take that states no circle is measured over the whole frame, as
+        before: copies of earlier takes do not change.
+      - A 60 fps take of the earlier table measures 0.026 with or without
+        a circle: with every eighth value kept near black the flat dark
+        samples of two frames are the same anyway. Not changed.
+      - `PictureArea` (what a copy stores as black) is still the app's
+        own circle.
+    - **Checked.** One frame of each kind, both eyes: the reader's
+      samples are those of an independent reader of the format (the
+      SHA-256 it states for each pair) and the pixels of the two DNGs that
+      came with each frame. Each frame as a take of one pair, with the
+      files beside it: opens at 60 fps, readout 14.556 ms and the white
+      balance from the take; its camera original DNGs state the pattern,
+      the levels and the neutral the frame's own DNG states. Then two
+      takes put together from those frames: the frame repeated with the
+      request numbers, the stamps and the order in the file of the first
+      720 and 450 records of the takes they come from (8.8 and 4.4 GB;
+      one record four places late in the first, one place in the second).
+      The list and a walk give the same pairs, none missing, in request
+      order; 59.94006 fps; every pair around the late record decodes from
+      its own place as itself; two seconds of each export through the
+      whole pipeline (120 frames, stabilized from the take's gyro, each
+      pose at the centre row's mid-exposure from the take's shutter list);
+      an archive copy of half a second, exact and at 1 bit a pixel, opens
+      as 30 frames at 59.94 fps.
+    - **Not done.** No whole take of either kind was at hand, one frame
+      of each: so no picture that moves, no sound held against it, and no
+      lossy copy's noise on a take that states a circle (the mechanism is
+      in a test on made-up frames, and in the measurement above). The
+      app's window (not started). A take says in `clip.json` which
+      signature its records carry; the app does not read that and goes by
+      the records themselves.
+    - **Tests** (fisheye 93, pipeline 330). `x6b`: the table by its length
+      and FNV-1a and against `Raised60`'s; a signature and the frame rates it belongs to; a take
+      set to 60 fps of each of the three kinds, one record out of order,
+      and a 50 fps take that holds a 60 fps record refused; the circle as
+      a take states it, whole, off and broken. `raw_archive`: the noise of
+      made-up frames whose outside is one value, over the whole frame and
+      inside the circle.
+    - **WINDOWS.** Shared code, nothing gated. `Take` has one more field
+      (`recorded_circle`) and `noise_of` one more argument: a literal or a
+      call in Windows-only code would want them (none was found by the
+      cross-check).
+
 27. **2.5.5 release (2026-11-07, Mac) — PUBLISHED: tag `v2.5.5` @ `90f11b7`
    (`gh release edit v2.5.5 --draft=false --latest`; assets = DMG + mac app
    zip + darwin-only `latest.json`, live at `releases/latest/download/latest.json`

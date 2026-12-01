@@ -38,9 +38,19 @@
 //! table steps by 16 (a bitmap marks the groups of 128 samples that carry
 //! them).
 //!
-//! The signature names the table, and must agree with `fps_setting`: 30 fps
-//! keeps every sensor value, 50 and 60 fps store coarser steps below 13472
-//! (the levels are the centres of those steps) and every value above.
+//! The signature names the table: 30 fps keeps every sensor value, 50 and
+//! 60 fps store coarser steps below 13472 (the levels are the centres of
+//! those steps) and every value above. A signature belongs to the frame
+//! rate settings whose takes record it ([`Profile::records`]), and that is
+//! all it says of the frame rate: a take set to 60 fps is recorded with a
+//! table of its own or with the finer table of the 50 fps takes, under
+//! that table's signature. The frame rate is the take's `fps_setting`, and
+//! the readout its sensor record's.
+//!
+//! A take may say that the camera itself has set the samples outside a
+//! circle around each channel's centre to one value (`clip.json` →
+//! `image_circle_mask`, [`RecordedCircle`]): they are samples like any
+//! other to the decoder.
 //!
 //! The samples are GBRG (`[1, 2, 0, 1]`), black level 64, white level 15408.
 //!
@@ -543,12 +553,17 @@ pub enum Profile {
     Exact30,
     /// 50 fps, the earlier table.
     Mid50,
-    /// 50 fps, the current table (finer between 1024 and 2047).
+    /// 50 fps, the current table (finer between 1024 and 2047). A take set
+    /// to 60 fps may be recorded with it too: the finer of that setting's
+    /// two kinds of take.
     Raised50,
     /// 60 fps, the earlier table.
     Coarse60,
     /// 60 fps, the current table (finer between 1024 and 2047).
     Raised60,
+    /// 60 fps, the table of [`Self::Raised60`] with every fourth value below
+    /// 128 where that one has every eighth.
+    FineDark60,
     /// One lens at 30 fps: every 10-bit sensor value kept.
     Single10,
     /// The same samples in the later block layout: a bit width for every 16.
@@ -586,12 +601,13 @@ pub enum Profile {
 
 impl Profile {
     /// A kept pair list names a profile by its place here: new ones go last.
-    pub const ALL: [Profile; 17] = [
+    pub const ALL: [Profile; 18] = [
         Self::Exact30, Self::Mid50, Self::Raised50, Self::Coarse60, Self::Raised60, Self::Single10, Self::Single10Split,
         Self::Frame10, Self::Frame14,
         Self::EyeScaled, Self::EyeScaledNear, Self::EyeNative, Self::EyeNativeNear, Self::EyeWideNear,
         Self::EyeScaled5760Near, Self::EyeNative5kNear,
         Self::Archive,
+        Self::FineDark60,
     ];
 
     /// The record signature.
@@ -602,6 +618,7 @@ impl Profile {
             Self::Raised50 => b"X6M50AB2",
             Self::Coarse60 => b"X6QBLK05",
             Self::Raised60 => b"X6QBLK0B",
+            Self::FineDark60 => b"X6Q6D128",
             Self::Single10 => b"X6S8B01\0",
             Self::Single10Split => b"X6S8B02\0",
             Self::Frame10 => b"X6D5B02\0",
@@ -621,8 +638,11 @@ impl Profile {
     pub fn records(self, layout: Layout, fps: u32) -> bool {
         match (self, layout) {
             (Self::Exact30, Layout::Paired) => fps == 30,
-            (Self::Mid50 | Self::Raised50, Layout::Paired) => fps == 50,
-            (Self::Coarse60 | Self::Raised60, Layout::Paired) => fps == 60,
+            (Self::Mid50, Layout::Paired) => fps == 50,
+            // The table of the 50 fps takes, and of a 60 fps take that is
+            // recorded with it.
+            (Self::Raised50, Layout::Paired) => fps == 50 || fps == 60,
+            (Self::Coarse60 | Self::Raised60 | Self::FineDark60, Layout::Paired) => fps == 60,
             (Self::Single10 | Self::Single10Split, Layout::Single { .. }) => fps == 30,
             (Self::Frame10, Layout::PairedOf(frame)) => frame.bits == 10 && frame.rates().contains(&fps),
             (Self::Frame14, Layout::PairedOf(frame)) => frame.bits == 14 && frame.rates().contains(&fps),
@@ -691,6 +711,7 @@ impl Profile {
             Self::Raised50 => &[(0, 4, 64), (256, 16, 48), (1024, 32, 32), (2048, 64, 32), (4096, 128, 73), (13440, 32, 1), (13472, 16, 182)],
             Self::Coarse60 => &[(0, 8, 32), (256, 32, 24), (1024, 128, 24), (4096, 256, 16), (8192, 512, 10), (13312, 160, 1), (13472, 16, 182)],
             Self::Raised60 => &[(0, 8, 32), (256, 32, 24), (1024, 64, 16), (2048, 128, 16), (4096, 256, 16), (8192, 512, 10), (13312, 160, 1), (13472, 16, 182)],
+            Self::FineDark60 => &[(0, 4, 32), (128, 8, 16), (256, 32, 24), (1024, 64, 16), (2048, 128, 16), (4096, 256, 16), (8192, 512, 10), (13312, 160, 1), (13472, 16, 182)],
             Self::Single10 | Self::Single10Split | Self::Frame10 | Self::EyeScaled | Self::EyeNative => &[(0, 1, 1024)],
             Self::Frame14 => &[(0, 1, 1024), (1024, 16, 960)],
             // Every value up to 84 and from 896, every other one between them.
@@ -704,7 +725,7 @@ impl Profile {
 
     /// Symbol → sensor level, in symbol order.
     pub fn levels(self) -> &'static [u16] {
-        static TABLES: OnceLock<[Vec<u16>; 17]> = OnceLock::new();
+        static TABLES: OnceLock<[Vec<u16>; 18]> = OnceLock::new();
         let tables = TABLES.get_or_init(|| {
             Profile::ALL.map(|p| {
                 p.runs().iter()
@@ -726,7 +747,7 @@ impl Profile {
     /// that keeps every value, and any paired record's from the threshold
     /// up). Empty for [`Self::Archive`], whose records state their own.
     pub fn sample_values(self) -> Vec<u16> {
-        let tailed = matches!(self, Self::Exact30 | Self::Mid50 | Self::Raised50 | Self::Coarse60 | Self::Raised60 | Self::Frame14);
+        let tailed = matches!(self, Self::Exact30 | Self::Mid50 | Self::Raised50 | Self::Coarse60 | Self::Raised60 | Self::FineDark60 | Self::Frame14);
         let mut out = Vec::new();
         for &(first, step, count) in self.runs() {
             let filled = tailed && step == 16 && (self.is_exact() || first as u32 >= THRESHOLD);
@@ -785,6 +806,63 @@ pub struct Seal {
     /// no pair: a sensor has `eye_frames − pairs` of those.
     pub eye_frames: Option<[u64; 2]>,
     pub eye_gaps: Option<[u64; 2]>,
+}
+
+/// What a take says the camera did to its frames before it stored them:
+/// every sample outside a circle around each channel's centre was set to
+/// one value (`clip.json` → `image_circle_mask`). The circle is in the
+/// frame's own pixels, a sample's centre at whole numbers. No light of the
+/// scene reaches those samples, and after this no noise of the sensor
+/// either: what is measured on a frame's samples is measured inside.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RecordedCircle {
+    /// Radius, pixels.
+    pub radius: f64,
+    /// Each channel's centre, `[x, y]`.
+    pub centers: [[f64; 2]; 2],
+    /// The value of the samples outside.
+    pub value: u16,
+}
+
+impl RecordedCircle {
+    /// The circle `clip` states for a take of two channels in `layout`;
+    /// `None` where it states none, says it is off, or states one that
+    /// cannot be gone by (no radius, not a centre for each channel, a value
+    /// no sample can have).
+    fn of_clip(clip: &serde_json::Value, layout: Layout) -> Option<Self> {
+        let mask = clip.get("image_circle_mask")?;
+        if layout.channels() != 2 || mask.get("enabled").and_then(|v| v.as_bool()) != Some(true) {
+            return None;
+        }
+        let radius = mask.get("radius_px").and_then(|v| v.as_f64()).filter(|r| r.is_finite() && *r > 0.0)?;
+        let listed: Vec<[f64; 2]> = mask.get("centers_xy_px")?.as_array()?.iter()
+            .filter_map(|c| match c.as_array()?.as_slice() {
+                [x, y] => Some([x.as_f64()?, y.as_f64()?]).filter(|c| c.iter().all(|v| v.is_finite())),
+                _ => None,
+            })
+            .collect();
+        let &[first, second] = listed.as_slice() else { return None };
+        // The centres are listed in the order of `eyes`, where the take names them: `CAM0` is channel 0.
+        let centers = match mask.get("eyes").and_then(|v| v.as_array()) {
+            None => [first, second],
+            Some(eyes) => match eyes.iter().map(|e| e.as_str()).collect::<Vec<_>>().as_slice() {
+                [Some("CAM0"), Some("CAM1")] => [first, second],
+                [Some("CAM1"), Some("CAM0")] => [second, first],
+                _ => return None,
+            },
+        };
+        let value = mask.get("outside_code").and_then(|v| v.as_u64()).filter(|v| *v < 1 << layout.bits())? as u16;
+        Some(Self { radius, centers, value })
+    }
+
+    /// Sample (`x`, `y`) of `channel` lies inside the circle, `margin`
+    /// pixels or more from its edge.
+    pub fn holds(&self, channel: usize, x: usize, y: usize, margin: f64) -> bool {
+        let Some(center) = self.centers.get(channel) else { return true };
+        let (dx, dy) = (x as f64 - center[0], y as f64 - center[1]);
+        let reach = (self.radius - margin).max(0.0);
+        dx * dx + dy * dy <= reach * reach
+    }
 }
 
 /// Why a folder that looks like a take cannot be opened.
@@ -857,6 +935,9 @@ pub struct Take {
     /// beside the capture.
     pub record_list: Option<String>,
     pub frame_list: Option<String>,
+    /// The circle outside which the camera set the samples to one value,
+    /// where the take says it did ([`RecordedCircle`]).
+    pub recorded_circle: Option<RecordedCircle>,
     pub seal: Seal,
     pub capture_bytes: u64,
 }
@@ -1061,6 +1142,7 @@ pub fn read_take(dir: &Path) -> Result<std::result::Result<Take, TakeProblem>> {
         white_balance_file: text("white_balance_file"),
         record_list: text("frame_index"),
         frame_list: text("frames_file"),
+        recorded_circle: RecordedCircle::of_clip(&clip, layout),
         seal: Seal {
             fps_setting, request_window: (lo as u32, hi as u32), received_pairs: received, pairs, bytes,
             eye_frames, eye_gaps: per_eye("eye_hardware_gaps").filter(|_| eye_frames.is_some()),
@@ -3488,7 +3570,8 @@ mod tests {
         Profile::from_signature(signature, Format { layout: Layout::Single { channel: 0 }, fps })
     }
 
-    /// The frame rate setting a 3840×3840 paired take's profile belongs to.
+    /// The frame rate setting a 3840×3840 paired take's profile belongs to
+    /// (the lower one, of a profile that belongs to two).
     fn rate(profile: Profile) -> u32 {
         [30, 50, 60].into_iter().find(|&fps| profile.records(Layout::Paired, fps)).expect("a paired profile")
     }
@@ -3525,15 +3608,35 @@ mod tests {
         let t = Profile::Single10.levels();
         assert!(t.len() == 1024 && t.iter().enumerate().all(|(i, v)| *v as usize == i));
         assert_eq!(Profile::Single10Split.levels(), t);
+        // The later table of 60 fps: that of `Raised60` from 128 up, and
+        // every fourth value below it where that one has every eighth.
+        let (fine, coarse) = (Profile::FineDark60.levels(), Profile::Raised60.levels());
+        assert_eq!((fine.len(), fnv(fine)), (313, 0xf4ff57a3b3b4b7ab));
+        assert_eq!(fine.iter().filter(|v| **v >= 128).collect::<Vec<_>>(), coarse.iter().filter(|v| **v >= 128).collect::<Vec<_>>());
+        assert!(fine.iter().take_while(|v| **v < 128).enumerate().all(|(i, v)| *v as usize == 4 * i));
+        assert!(coarse.iter().take_while(|v| **v < 128).enumerate().all(|(i, v)| *v as usize == 8 * i));
+        assert!(fine.windows(2).all(|w| w[0] < w[1]) && *fine.last().unwrap() == 16368);
     }
 
     #[test]
-    fn a_signature_belongs_to_one_frame_rate() {
+    fn a_signature_belongs_to_its_frame_rates() {
         assert_eq!(of_pair(b"L1024___", 30), Some(Profile::Exact30));
         assert_eq!(of_pair(b"X6QBLK0B", 60), Some(Profile::Raised60));
         assert_eq!(of_pair(b"X6QBLK0B", 50), None);
-        assert_eq!(of_pair(b"X6M50AB2", 60), None);
         assert_eq!(of_pair(b"UNKNOWN!", 30), None);
+        // The table of the 50 fps takes is also that of a 60 fps take
+        // recorded with it: one signature, either setting, never 30. The
+        // earlier 50 fps table is of 50 fps takes alone.
+        assert_eq!(of_pair(b"X6M50AB2", 50), Some(Profile::Raised50));
+        assert_eq!(of_pair(b"X6M50AB2", 60), Some(Profile::Raised50));
+        assert_eq!(of_pair(b"X6M50AB2", 30), None);
+        assert_eq!(of_pair(b"X6M50ABC", 50), Some(Profile::Mid50));
+        assert_eq!(of_pair(b"X6M50ABC", 60), None);
+        // A 60 fps take has three signatures of its own, each its table.
+        assert_eq!(of_pair(b"X6QBLK05", 60), Some(Profile::Coarse60));
+        assert_eq!(of_pair(b"X6Q6D128", 60), Some(Profile::FineDark60));
+        assert_eq!(of_pair(b"X6Q6D128", 50), None);
+        assert_ne!(Profile::FineDark60.levels(), Profile::Raised60.levels());
         // Two signatures at 30 fps, one for each layout.
         assert_eq!(of_one_lens(b"X6S8B01\0", 30), Some(Profile::Single10));
         assert_eq!(of_one_lens(b"X6S8B01\0", 60), None);
@@ -3545,6 +3648,7 @@ mod tests {
         assert!(Profile::Single10Split.layout_is(Layout::Single { channel: 0 }) && !Profile::Single10Split.layout_is(Layout::Paired));
         // A kept pair list names a profile by its place: the earlier ones stay where they were.
         assert_eq!(Profile::ALL[..6], [Profile::Exact30, Profile::Mid50, Profile::Raised50, Profile::Coarse60, Profile::Raised60, Profile::Single10]);
+        assert_eq!(Profile::ALL[16..], [Profile::Archive, Profile::FineDark60]);
         assert!(Profile::Exact30.layout_is(Layout::Paired) && !Profile::Exact30.layout_is(Layout::Single { channel: 0 }));
     }
 
@@ -3570,6 +3674,91 @@ mod tests {
             assert!(right[..EYE_SAMPLES].iter().all(|&v| v == 7));
             assert_eq!(fnv(&right[EYE_SAMPLES..]), fnv(&out[EYE_SAMPLES..]));
         }
+    }
+
+    /// A take set to 60 fps opens with any of the tables a camera records
+    /// that setting with: its own two, and the 50 fps takes'. Each record
+    /// comes back as its own table stores it, and the frame rate is the
+    /// take's, whatever the signature.
+    #[test]
+    fn a_60_fps_take_of_each_kind_opens() {
+        let samples = test_samples(11);
+        for (n, profile) in [Profile::Raised60, Profile::FineDark60, Profile::Raised50].into_iter().enumerate() {
+            let dir = temp_dir(&format!("sixty-{n}"));
+            // Request 8 lies before request 7 in the file.
+            let records = [
+                encode_record(profile, 6, [1_000_000_000, 999_971_000], &samples),
+                encode_record(profile, 8, [1_033_366_667, 1_033_337_667], &samples),
+                encode_record(profile, 7, [1_016_683_333, 1_016_654_333], &samples),
+            ];
+            write_take(&dir, 60, (6, 8), &records);
+            let take = read_take(&dir).unwrap().unwrap();
+            assert_eq!((take.fps_setting, take.format(), take.recorded_circle), (60, Format::paired(60), None), "{profile:?}");
+            assert!((take.nominal_fps() - 60000.0 / 1001.0).abs() < 1e-9);
+            let pairs = scan_pairs(&take, |_, _| true).unwrap().unwrap();
+            assert_eq!(pairs.iter().map(|p| (p.request, p.profile)).collect::<Vec<_>>(), vec![(6, profile), (7, profile), (8, profile)]);
+            assert!(missing_requests(&take, &pairs).is_empty() && pairs[1].offset > pairs[2].offset, "{profile:?}");
+            let mut file = File::open(take.capture_path()).unwrap();
+            let (mut record, mut out) = (Vec::new(), vec![0u16; 2 * EYE_SAMPLES]);
+            decode_pair(&mut file, &pairs[1], take.format(), Channels::Both, &mut record, &mut out, 0).unwrap();
+            assert_eq!(fnv(&out), fnv(&samples.iter().map(|&v| stored_value(profile, v)).collect::<Vec<_>>()), "{profile:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // The finer table keeps what the coarser one rounds away below 128, and nothing else differs.
+        let dark: Vec<u16> = (0..2 * EYE_SAMPLES).map(|i| (i % 4000) as u16).collect();
+        let stored = |profile: Profile| -> Vec<u16> { dark.iter().map(|&v| stored_value(profile, v)).collect() };
+        let (fine, coarse) = (stored(Profile::FineDark60), stored(Profile::Raised60));
+        assert!(dark.iter().zip(&fine).all(|(v, f)| *v >= 128 || v.abs_diff(*f) <= 2));
+        assert!(dark.iter().zip(&coarse).any(|(v, c)| *v < 128 && v.abs_diff(*c) == 4));
+        assert!(dark.iter().zip(fine.iter().zip(&coarse)).all(|(v, (f, c))| *v < 128 || f == c));
+        // A 50 fps take holds no record of a 60 fps table.
+        let dir = temp_dir("fifty");
+        write_take(&dir, 50, (6, 6), &[encode_record(Profile::FineDark60, 6, [1_000_000_000, 999_971_000], &samples)]);
+        let take = read_take(&dir).unwrap().unwrap();
+        assert!(scan_pairs(&take, |_, _| true).unwrap_err().to_string().contains("unsupported signature"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The circle a take says the camera blackened its frames outside of:
+    /// read where it is stated whole and on, each centre with its channel.
+    #[test]
+    fn the_circle_a_take_states_is_read() {
+        let clip = |mask: &str| -> serde_json::Value {
+            serde_json::from_str(&format!(r#"{{"layout":"paired-bayer-v1","fps_setting":60,"size":[3840,3840]{mask}}}"#)).unwrap()
+        };
+        let of = |mask: &str| RecordedCircle::of_clip(&clip(mask), Layout::Paired);
+        assert_eq!(of(""), None);
+        let whole = r#","image_circle_mask":{"enabled":true,"radius_px":2009,"centers_xy_px":[[1911.5,1923.25],[1916.5,1920.0]],"eyes":["CAM0","CAM1"],"outside_code":64}"#;
+        let circle = of(whole).unwrap();
+        assert_eq!(circle, RecordedCircle { radius: 2009.0, centers: [[1911.5, 1923.25], [1916.5, 1920.0]], value: 64 });
+        // Inside, on the edge, outside; a margin draws the edge in; a channel the take has no centre for is all inside.
+        assert!(circle.holds(0, 1911, 1923, 0.0) && circle.holds(0, 1911 + 2008, 1923, 0.0) && !circle.holds(0, 1911 + 2010, 1923, 0.0));
+        assert!(!circle.holds(0, 1911 + 2008, 1923, 3.0) && circle.holds(0, 1911 + 2005, 1923, 3.0));
+        assert!(!circle.holds(1, 0, 0, 0.0) && circle.holds(2, 0, 0, 0.0));
+        // The centres go with the names beside them.
+        let swapped = of(&whole.replace(r#"["CAM0","CAM1"]"#, r#"["CAM1","CAM0"]"#)).unwrap();
+        assert_eq!(swapped.centers, [[1916.5, 1920.0], [1911.5, 1923.25]]);
+        assert_eq!(of(&whole.replace(r#","eyes":["CAM0","CAM1"]"#, "")).unwrap().centers, circle.centers);
+        // Off, or not whole: none.
+        for broken in [
+            whole.replace("\"enabled\":true", "\"enabled\":false"),
+            whole.replace("\"radius_px\":2009", "\"radius_px\":0"),
+            whole.replace("[[1911.5,1923.25],[1916.5,1920.0]]", "[[1911.5,1923.25]]"),
+            whole.replace(r#"["CAM0","CAM1"]"#, r#"["CAM0","CAM0"]"#),
+            whole.replace("\"outside_code\":64", "\"outside_code\":16384"),
+            whole.replace(",\"outside_code\":64", ""),
+        ] {
+            assert_eq!(of(&broken), None, "{broken}");
+        }
+        // A take of one lens states none that is gone by.
+        assert_eq!(RecordedCircle::of_clip(&clip(whole), Layout::Single { channel: 0 }), None);
+        // And it comes with the take's description.
+        let dir = temp_dir("circle");
+        write_take(&dir, 60, (1, 1), &[bare_record(Layout::Paired, Profile::FineDark60, 1, [10, 20], 8)]);
+        let text = std::fs::read_to_string(dir.join(CLIP_FILE)).unwrap();
+        std::fs::write(dir.join(CLIP_FILE), format!("{}{whole}}}", text.trim_end().strip_suffix('}').unwrap())).unwrap();
+        assert_eq!(read_take(&dir).unwrap().unwrap().recorded_circle, Some(circle));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4405,7 +4594,7 @@ mod tests {
             window.map_or(String::new(), |w| format!(r#","recorded_bayer_window_xywh":{w:?}"#)));
         let take_of = |layout: Layout| Take {
             dir: dir.clone(), layout, fps_setting: 30, width: layout.width() as u32, height: layout.height() as u32, cfa: CFA, black_level: 64, white_level: 1023, stated_levels: None,
-            clock_start: None, audio_file: None, audio_timing: None, sensor_metadata: Some("sensor-metadata.json".into()), exposure_file: None, white_balance_file: None, record_list: None, frame_list: None,
+            clock_start: None, audio_file: None, audio_timing: None, sensor_metadata: Some("sensor-metadata.json".into()), exposure_file: None, white_balance_file: None, record_list: None, frame_list: None, recorded_circle: None,
             seal: Seal { fps_setting: 30, request_window: (1, 1), received_pairs: 1, pairs: 1, bytes: 0, eye_frames: None, eye_gaps: None }, capture_bytes: 0,
         };
         let placed = |take: &Take, cam0: String, cam1: Option<String>| -> Option<[EyeWindow; 2]> {
@@ -4579,7 +4768,7 @@ mod tests {
         // The profiles a kept pair list already names keep their places.
         assert_eq!(Profile::ALL[7..9], [Profile::Frame10, Profile::Frame14]);
         assert_eq!(Profile::ALL[9..14], [Profile::EyeScaled, Profile::EyeScaledNear, Profile::EyeNative, Profile::EyeNativeNear, Profile::EyeWideNear]);
-        assert_eq!(Profile::ALL[14..], [Profile::EyeScaled5760Near, Profile::EyeNative5kNear, Profile::Archive]);
+        assert_eq!(Profile::ALL[14..17], [Profile::EyeScaled5760Near, Profile::EyeNative5kNear, Profile::Archive]);
     }
 
     /// A take with a record for each eye: the records lie in any order, one

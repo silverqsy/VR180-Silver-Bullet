@@ -2096,7 +2096,7 @@ mod tests {
             stated_levels: None, white_balance_file: None,
             layout: Layout::Paired, cfa: x6b::CFA, black_level: x6b::BLACK_LEVEL, white_level: x6b::WHITE_LEVEL,
             dir: dir.clone(), fps_setting: 60, width: 3840, height: 3840, clock_start: None,
-            audio_file: None, audio_timing: None, sensor_metadata: None, exposure_file: None, record_list: None, frame_list: None,
+            audio_file: None, audio_timing: None, sensor_metadata: None, exposure_file: None, record_list: None, frame_list: None, recorded_circle: None,
             seal: x6b::Seal { fps_setting: 60, request_window: (10, 13), received_pairs: 3, pairs: 3, bytes: 3 * 8192, eye_frames: None, eye_gaps: None },
             capture_bytes: 3 * 8192,
         };
@@ -2194,7 +2194,7 @@ mod tests {
             stated_levels: None, white_balance_file: None,
             layout: Layout::Paired, cfa: x6b::CFA, black_level: x6b::BLACK_LEVEL, white_level: x6b::WHITE_LEVEL,
             dir: dir.clone(), fps_setting: 30, width: 3840, height: 3840, clock_start: None,
-            audio_file: None, audio_timing: None, sensor_metadata: None, exposure_file: None, record_list: None, frame_list: None,
+            audio_file: None, audio_timing: None, sensor_metadata: None, exposure_file: None, record_list: None, frame_list: None, recorded_circle: None,
             seal: x6b::Seal { fps_setting: 30, request_window: (1, 1), received_pairs: 1, pairs: 1, bytes: 8192, eye_frames: None, eye_gaps: None },
             capture_bytes: 8192,
         };
@@ -2227,7 +2227,7 @@ mod tests {
             layout: Layout::Paired, cfa: x6b::CFA, black_level: x6b::BLACK_LEVEL, white_level: x6b::WHITE_LEVEL,
             dir: dir.clone(), fps_setting: 50, width: 3840, height: 3840,
             clock_start: Some(x6b::ClockAnchor { counter_ticks: 0, counter_hz: hz, ..Default::default() }),
-            audio_file: None, audio_timing: None, sensor_metadata: Some("sensor-metadata.json".into()), exposure_file: None, record_list: None, frame_list: None,
+            audio_file: None, audio_timing: None, sensor_metadata: Some("sensor-metadata.json".into()), exposure_file: None, record_list: None, frame_list: None, recorded_circle: None,
             seal: x6b::Seal { fps_setting: 50, request_window: (10, 13), received_pairs: 4, pairs: 4, bytes: 4 * 8192, eye_frames: None, eye_gaps: None },
             capture_bytes: 4 * 8192,
         };
@@ -2481,7 +2481,7 @@ mod tests {
             stated_levels: None, white_balance_file: None,
             layout: Layout::Single { channel }, cfa: x6b::CFA, black_level: 64, white_level: 1023,
             dir: dir.clone(), fps_setting: 30, width: 7680, height: 7680, clock_start: None,
-            audio_file: None, audio_timing: None, sensor_metadata: Some("sensor-metadata.json".into()), exposure_file: None, record_list: None, frame_list: None,
+            audio_file: None, audio_timing: None, sensor_metadata: Some("sensor-metadata.json".into()), exposure_file: None, record_list: None, frame_list: None, recorded_circle: None,
             seal: x6b::Seal { fps_setting: 30, request_window: (900, 900), received_pairs: 1, pairs: 1, bytes: 8192, eye_frames: None, eye_gaps: None },
             capture_bytes: 8192,
         };
@@ -2532,7 +2532,7 @@ mod tests {
             stated_levels: None, white_balance_file: None,
             layout, cfa: x6b::CFA, black_level: 64, white_level: 1023,
             dir: dir.clone(), fps_setting: 30, width: side, height: side, clock_start: None,
-            audio_file: None, audio_timing: None, sensor_metadata: record.map(str::to_owned), exposure_file: None, record_list: None, frame_list: None,
+            audio_file: None, audio_timing: None, sensor_metadata: record.map(str::to_owned), exposure_file: None, record_list: None, frame_list: None, recorded_circle: None,
             seal: x6b::Seal { fps_setting: 30, request_window: (1, 1), received_pairs: 1, pairs: 1, bytes: 8192, eye_frames: None, eye_gaps: None },
             capture_bytes: 8192,
         };
@@ -2702,7 +2702,7 @@ mod tests {
             stated_levels: None, white_balance_file: None,
             layout: Layout::EyeRecords(frame), cfa: x6b::CFA, black_level: 64, white_level: 1023,
             dir: dir.to_path_buf(), fps_setting: 60, width: frame.width as u32, height: frame.height as u32, clock_start: None,
-            audio_file: None, audio_timing: None, sensor_metadata: None, exposure_file: None, record_list: None, frame_list: None,
+            audio_file: None, audio_timing: None, sensor_metadata: None, exposure_file: None, record_list: None, frame_list: None, recorded_circle: None,
             seal: x6b::Seal { fps_setting: 60, request_window: (500, 503), received_pairs: pairs, pairs, bytes: capture_bytes, eye_frames: Some([pairs, pairs + 2]), eye_gaps: Some([1, 0]) },
             capture_bytes,
         }

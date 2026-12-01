@@ -167,7 +167,13 @@ impl Curve {
 /// is half that of its differences, and a line is laid through the levels.
 /// A level whose differences are far above the line (something moved there)
 /// is left out of a second fit.
-pub fn noise_of(frames: &[(&[u16], &[u16])], width: usize, height: usize, black: u16, white: u16) -> (f64, f64) {
+///
+/// `recorded`: the circle outside which the camera set the take's samples
+/// to one value, where the take states one. Those samples are the same in
+/// every frame, and counted with the others they would have the darkest
+/// level measured as free of noise: a sample is taken inside the circle
+/// alone, its neighbours with it.
+pub fn noise_of(frames: &[(&[u16], &[u16])], width: usize, height: usize, black: u16, white: u16, recorded: Option<&x6b::RecordedCircle>) -> (f64, f64) {
     let range = (white.saturating_sub(black)).max(1) as f64;
     let unit = range / 512.0;
     // What a take whose noise cannot be measured is given: that of a 10-bit
@@ -178,11 +184,15 @@ pub fn noise_of(frames: &[(&[u16], &[u16])], width: usize, height: usize, black:
     let mut bins: Vec<Vec<(f32, f32, f32)>> = vec![Vec::new(); BINS];
     let per = width * height;
     for (first, second) in frames {
-        for (a, b) in first.chunks_exact(per).zip(second.chunks_exact(per)) {
+        for (channel, (a, b)) in first.chunks_exact(per).zip(second.chunks_exact(per)).enumerate() {
             // Every third site of every third row: all four colours come by.
             for y in (2..height.saturating_sub(2)).step_by(3) {
                 let row = y * width;
                 for x in (2..width.saturating_sub(2)).step_by(3) {
+                    // (Three pixels in from the circle's edge: the neighbours looked at are two away.)
+                    if recorded.is_some_and(|circle| !circle.holds(channel, x, y, 3.0)) {
+                        continue;
+                    }
                     let i = row + x;
                     let (c0, c1) = (a[i] as f64, b[i] as f64);
                     if c0.max(c1) >= 0.95 * white as f64 {
@@ -1103,7 +1113,7 @@ pub fn archive_take(
                 }
             }
             let pairs_of: Vec<(&[u16], &[u16])> = looked.iter().zip(&after).map(|(a, b)| (&a[..], &b[..])).collect();
-            let noise = noise_of(&pairs_of, width, height, take.black_level, take.white_level);
+            let noise = noise_of(&pairs_of, width, height, take.black_level, take.white_level, take.recorded_circle.as_ref());
             // The smallest value the frames hold, and a little below it.
             let lowest = looked.iter().flat_map(|f| f.iter().step_by(7)).copied().min().unwrap_or(0);
             let values = index.pairs[frames.start].profile.sample_values();
@@ -1508,21 +1518,20 @@ mod tests {
         assert_eq!(even.code_of(levels[40]) - even.code_of(levels[39]), WHITE_APART as u16);
     }
 
-    /// Frames of a known noise: the fit finds it.
-    #[test]
-    fn the_noise_of_made_up_frames_is_found() {
-        let (w, h, black, white) = (480usize, 360usize, 64u16, 1023u16);
-        let (a, b) = (0.03f64, 0.3f64);
+    /// Two frames of one made-up picture, `width × height` samples of one
+    /// channel: `level(x, y)` above `black`, each sample with a noise of
+    /// variance `a · level + b`.
+    fn made_up_frames(width: usize, height: usize, black: u16, white: u16, (a, b): (f64, f64), level: &dyn Fn(usize, usize) -> f64) -> [Vec<u16>; 2] {
         let mut state = 0x2545F4914F6CDD1Du64;
         let mut uniform = move || {
             state ^= state << 13; state ^= state >> 7; state ^= state << 17;
             (state >> 11) as f64 / (1u64 << 53) as f64
         };
-        let mut frame = |seed_level: &dyn Fn(usize, usize) -> f64| -> Vec<u16> {
-            let mut out = Vec::with_capacity(w * h);
-            for y in 0..h {
-                for x in 0..w {
-                    let level = seed_level(x, y);
+        let mut frame = || -> Vec<u16> {
+            let mut out = Vec::with_capacity(width * height);
+            for y in 0..height {
+                for x in 0..width {
+                    let level = level(x, y);
                     let sd = (a * level + b).sqrt();
                     // Twelve uniform draws: near enough to a normal one.
                     let n: f64 = (0..12).map(|_| uniform()).sum::<f64>() - 6.0;
@@ -1531,11 +1540,47 @@ mod tests {
             }
             out
         };
+        [frame(), frame()]
+    }
+
+    /// Frames of a known noise: the fit finds it.
+    #[test]
+    fn the_noise_of_made_up_frames_is_found() {
+        let (w, h, black, white) = (480usize, 360usize, 64u16, 1023u16);
+        let (a, b) = (0.03f64, 0.3f64);
         // Flat bands of rising brightness.
         let level = |_x: usize, y: usize| 2.0 * 1.6f64.powi((y * 12 / h) as i32);
-        let (first, second) = (frame(&level), frame(&level));
-        let (fa, fb) = noise_of(&[(&first, &second)], w, h, black, white);
+        let [first, second] = made_up_frames(w, h, black, white, (a, b), &level);
+        let (fa, fb) = noise_of(&[(&first, &second)], w, h, black, white, None);
         assert!((fa / a - 1.0).abs() < 0.2 && (fb - b).abs() < 0.15, "{fa} {fb}");
+    }
+
+    /// Frames whose samples outside a circle the camera has set to black:
+    /// measured inside the circle the take states, the noise is the
+    /// picture's. Measured over the whole frame, the samples that are the
+    /// same in both frames pass for a darkest level with no noise at all.
+    #[test]
+    fn the_noise_is_measured_inside_the_circle_a_take_states() {
+        let (w, h, black, white) = (960usize, 720usize, 64u16, 1023u16);
+        let (a, b) = (0.03f64, 0.3f64);
+        let level = |_x: usize, y: usize| 2.0 * 1.6f64.powi((y * 12 / h) as i32);
+        let [mut first, mut second] = made_up_frames(w, h, black, white, (a, b), &level);
+        let circle = x6b::RecordedCircle { radius: 340.0, centers: [[479.5, 359.5]; 2], value: black };
+        let (as_shot_a, as_shot_b) = noise_of(&[(&first, &second)], w, h, black, white, None);
+        assert!((as_shot_a / a - 1.0).abs() < 0.2 && (as_shot_b - b).abs() < 0.15, "{as_shot_a} {as_shot_b}");
+        for frame in [&mut first, &mut second] {
+            for y in 0..h {
+                for x in 0..w {
+                    if !circle.holds(0, x, y, 0.0) {
+                        frame[y * w + x] = circle.value;
+                    }
+                }
+            }
+        }
+        let (whole_a, whole_b) = noise_of(&[(&first, &second)], w, h, black, white, None);
+        assert!(whole_b < 0.1 * b, "the whole frame: {whole_a} {whole_b}");
+        let (fa, fb) = noise_of(&[(&first, &second)], w, h, black, white, Some(&circle));
+        assert!((fa / a - 1.0).abs() < 0.2 && (fb - b).abs() < 0.15, "inside the circle: {fa} {fb}");
     }
 
     #[test]

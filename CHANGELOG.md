@@ -166,6 +166,25 @@ picture, the order of the eyes and the stabilization were right with the
   takes: every frame of three of them decodes, and each frame lies on the
   sensor where its take says, to the pixel (the sensor's fixed pattern in
   it lies on that of a 5760 and of a 6000 frame, in both eyes).
+- **Two more kinds of 60 fps take.** A 3840 × 3840 take set to 60 fps
+  may be stored in two more ways: with its darkest values in steps half
+  as wide (every fourth value below 128 where such a take had every
+  eighth, the rest as before), or with the finer steps a 50 fps take is
+  stored with, which costs more data. Until now each was refused as a
+  take the app did not know, the second because its frames are marked
+  as those of a 50 fps take are. Both open like the other takes:
+  preview, development, stabilization, every export, the camera original
+  DNGs and an archive copy. A take's frame rate is the one it states and
+  its readout time the one its own sensor record gives, whichever way it
+  is stored. Takes stored the earlier ways open as before.
+- **A take whose corners the camera has already made black.** A camera
+  may set the samples outside the lens's image circle to black itself
+  and say so in the take. Nothing has to be done for such a take. The
+  one thing that looked at those samples was a lossy archive copy, which
+  lays its codes out by the sensor's noise as measured on the take:
+  samples that are the same in every frame made the darkest values look
+  free of noise. The noise of such a take is measured inside the circle
+  the take states.
 - **Enhanced frames in the Lens Space view.** A take whose frames were
   enhanced in a raw converter has the two larger sizes in the Lens Space
   view as well, **13120 × 6560** and **16384 × 8192**, under the choice
