@@ -107,6 +107,9 @@ impl App {
         let raw_auto = if is_raw { self.raw_auto_shown() } else { RawAutoShown::Off };
         let raw_camera = self.loaded_raw_camera();
         let s = &mut self.settings;
+        // A grade saved with the white balance there was (two sliders on the
+        // picture after the LUT) has it moved into the one there is.
+        s.carry_earlier_balance(is_raw.then_some(raw_camera));
 
         if is_raw {
             let read = draw_raw_develop_section(ui, &mut s.raw, raw_camera,
@@ -135,12 +138,17 @@ impl App {
                 "Blackmagic RAW colour controls need the clip probe's colour block — rebuild the helper (helpers/braw/build_braw.sh)."
             )).small().color(Color32::GRAY));
         } else {
-            // The tone controls: changes of exposure in linear light, made
-            // ahead of the LUT. A raw clip has them in its development
-            // above, and a linear DNG has no place for them.
-            if !is_raw && !dng_mode {
-                draw_tone_section(ui, &mut s.tone);
+            // The white balance and the tone controls: changes of the light
+            // itself, made ahead of the LUT. A raw clip has both in its
+            // development above. A linear DNG takes the white balance (as
+            // its neutral) and has no place for the tone controls.
+            if !is_raw {
+                draw_balance_section(ui, &mut s.tone);
                 ui.separator();
+                if !dng_mode {
+                    draw_tone_section(ui, &mut s.tone);
+                    ui.separator();
+                }
             }
             // CDL: lift / gamma / gain, on the codes ahead of the LUT.
             ui.label(RichText::new(tr("Lift / Gamma / Gain")).strong());
@@ -154,7 +162,7 @@ impl App {
             // Highlights above took their place: offered while a grade
             // still holds a value in one (and until the section is reset,
             // so a slider does not go while it is being moved through 0).
-            let zones_id = egui::Id::new(("cdl_zones_shown", loaded.clone()));
+            let zones_id = egui::Id::new(("cdl_zones_shown", loaded));
             let zones = s.shadow != 0.0 || s.highlight != 0.0
                 || ui.data(|d| d.get_temp::<bool>(zones_id)).unwrap_or(false);
             if zones {
@@ -175,34 +183,12 @@ impl App {
 
             ui.separator();
 
-            // Saturation, and the temperature and tint this section has
-            // always had: all three on the picture after the LUT. Where the
-            // white balance in linear light is offered above, those two are
-            // shown only while a grade still holds a value in one (and
-            // until the section is reset), as the two zone controls are.
-            let linear_balance = !is_raw && !dng_mode;
-            let earlier_id = egui::Id::new(("colour_balance_shown", loaded));
-            let earlier = linear_balance
-                && (s.temperature != 0.0 || s.tint != 0.0 || ui.data(|d| d.get_temp::<bool>(earlier_id)).unwrap_or(false));
-            if !linear_balance || earlier {
-                ui.label(RichText::new(tr(if earlier { "White balance (earlier)" } else { "White balance" })).strong());
-                ui.add(egui::Slider::new(&mut s.temperature, -1.0..=1.0)
-                    .text(tr(if earlier { "Temperature (earlier)" } else { "Temperature" })).fixed_decimals(2));
-                ui.add(egui::Slider::new(&mut s.tint, -1.0..=1.0)
-                    .text(tr(if earlier { "Tint (earlier)" } else { "Tint" })).fixed_decimals(2));
-            }
-            if earlier {
-                ui.label(RichText::new(tr(
-                    "From a grade made before the white balance above existed. They work on the picture after the LUT; the two above work in linear light, ahead of it. Reset takes them away."
-                )).small().color(Color32::GRAY));
-            }
+            // Saturation: on the picture after the LUT.
             ui.add(egui::Slider::new(&mut s.saturation, 0.0..=2.0)
                 .text(tr("Saturation")).fixed_decimals(2));
-            let reset = ui.button(tr("Reset color")).clicked();
-            if reset {
-                s.temperature = 0.0; s.tint = 0.0; s.saturation = 1.0;
+            if ui.button(tr("Reset saturation")).clicked() {
+                s.saturation = 1.0;
             }
-            ui.data_mut(|d| d.insert_temp(earlier_id, earlier && !reset));
         }
 
         if !single_eye {
@@ -451,24 +437,11 @@ impl App {
     }
 }
 
-/// A slider whose effective drag is scaled by `1/zoom` when zoomed in
-/// (`zoom > 1`), giving sub-pixel-fine value control for alignment while
-/// the slider still spans the full range. At `zoom == 1` it's a plain
-/// slider. The trick: after egui maps the cursor position to a value, we
-/// keep only `1/zoom` of this frame's change, so the value creeps at
-/// `1/zoom` of cursor speed.
-/// Color panel ▸ Raw development: the white balance and tone controls of a
-/// raw video clip, in a raw converter's own terms (kelvin and tint; stops;
-/// −100..100). The white balance shows the effective value: the camera's
-/// until the user moves it.
-///
-/// `status`: what the last read of the clip's Camera Raw settings came to,
-/// shown under its button; `can_read`: no such read is under way. Returns
-/// whether that button was pressed.
-/// The tone controls of a clip that is not raw: the six a raw clip has in
-/// its development, each a change of exposure in linear light ahead of the
-/// LUT (`vr180_pipeline::tone_linear`).
-pub(super) fn draw_tone_section(ui: &mut egui::Ui, tone: &mut vr180_pipeline::tone_linear::ToneSettings) {
+/// The white balance of a clip that is not raw: the first thing done to its
+/// light, as in a raw development, ahead of the tone controls and the LUT
+/// (`vr180_pipeline::tone_linear::balance_matrix`). The clip's one white
+/// balance.
+pub(super) fn draw_balance_section(ui: &mut egui::Ui, tone: &mut vr180_pipeline::tone_linear::ToneSettings) {
     // The white balance: the first thing done to the light, as in a raw
     // development. A clip that is not raw does not say what white it was
     // balanced for, so the two are changes from the white it has.
@@ -481,7 +454,12 @@ pub(super) fn draw_tone_section(ui: &mut egui::Ui, tone: &mut vr180_pipeline::to
         tone.temperature = 0.0;
         tone.tint = 0.0;
     }
-    ui.separator();
+}
+
+/// The tone controls of a clip that is not raw: the six a raw clip has in
+/// its development, each a change of exposure in linear light ahead of the
+/// LUT (`vr180_pipeline::tone_linear`).
+pub(super) fn draw_tone_section(ui: &mut egui::Ui, tone: &mut vr180_pipeline::tone_linear::ToneSettings) {
     ui.label(RichText::new(tr("Tone")).strong());
     ui.add(egui::Slider::new(&mut tone.exposure, -5.0..=5.0).text(tr("Exposure")).fixed_decimals(2))
         .on_hover_text(tr("In stops, as a change of the light itself: ahead of the LUT, so what the LUT presses against white or black is still there to bring back."));
@@ -502,6 +480,14 @@ pub(super) fn draw_tone_section(ui: &mut egui::Ui, tone: &mut vr180_pipeline::to
     )).small().color(Color32::GRAY));
 }
 
+/// Color panel ▸ Raw development: the white balance and tone controls of a
+/// raw video clip, in a raw converter's own terms (kelvin and tint; stops;
+/// −100..100). The white balance shows the effective value: the camera's
+/// until the user moves it.
+///
+/// `status`: what the last read of the clip's Camera Raw settings came to,
+/// shown under its button; `can_read`: no such read is under way. Returns
+/// whether that button was pressed.
 pub(super) fn draw_raw_develop_section(
     ui: &mut egui::Ui,
     raw: &mut vr180_pipeline::raw_tone::RawSettings,

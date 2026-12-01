@@ -388,9 +388,13 @@ pub struct Settings {
     pub shadow: f32,
     /// Highlight smooth-rolloff zone adjust [-1..+1].
     pub highlight: f32,
-    /// Temperature [-1..+1]. Positive = warmer, negative = cooler.
+    /// The white balance a grade could hold before the one in linear light
+    /// (`tone`'s, or a raw clip's own): temperature and tint [-1..+1] of the
+    /// picture after the LUT. Nothing sets them now. A grade that was saved
+    /// with a value in one has it counted into the clip's one white balance
+    /// (`balance_carried`), and moved there for good when the clip's colour
+    /// controls are shown (`carry_earlier_balance`).
     pub temperature: f32,
-    /// Tint [-1..+1]. Positive = magenta, negative = green.
     pub tint: f32,
     /// Saturation. 1.0 = neutral, 0.0 = grayscale, 2.0 = double.
     pub saturation: f32,
@@ -720,15 +724,70 @@ pub(crate) fn load_lut_cached(lut_path: &str) -> Option<vr180_core::Cube3DLut> {
 
 /// Limit a colour-stack plan to what a linear DNG carries as metadata
 /// (`still_export::grade_metadata`: white balance, CDL tone, saturation,
-/// per-eye trims): no 3D LUT, no sharpening, no automatic eye matching.
+/// per-eye trims): no 3D LUT, no sharpening, no automatic eye matching, and
+/// of the tone stage its white balance alone (the DNG's neutral).
 /// The still preview and the still-DNG export both go through this so the
 /// preview shows exactly what the DNG will.
 pub fn restrict_to_dng_metadata(plan: &mut vr180_pipeline::gpu::ColorStackPlan) {
+    use vr180_pipeline::tone_linear::{LinearTone, ToneSettings};
     plan.lut = None;
     plan.sharpen = Default::default();
     plan.auto_eye_match = None;
     plan.log_exposure = None;
-    plan.tone = None;
+    plan.tone = plan.tone.take().and_then(|stage| {
+        let settings = ToneSettings { temperature: stage.settings.temperature, tint: stage.settings.tint, ..Default::default() };
+        (!settings.is_identity()).then_some(LinearTone { settings, pre_stops: 0.0, ..stage })
+    });
+}
+
+/// A unit of the white balance a grade could hold before the one in linear
+/// light (the colour grade's temperature and tint, −1..1 each, on the
+/// picture after the LUT) in mireds of temperature and in units of tint of
+/// the one there is: what moves a mid grey's colour about as far through a
+/// log clip's LUT. Measured on a grey of a daylight I-Log clip (red to
+/// blue 0.876 as shot): 0.3 of the earlier temperature brings it to 1.048
+/// and −0.3 to 0.733, 27 mireds of this one to 1.050 and 0.726; the
+/// earlier tint moves its green against red and blue by 10 % down and 8 %
+/// up at ±0.3, this one by as much at 23 units.
+pub const EARLIER_TEMPERATURE_MIREDS: f32 = 90.0;
+pub const EARLIER_TINT_UNITS: f32 = 75.0;
+
+/// A clip's white balance with an earlier grade's `temperature` and `tint`
+/// counted in: the tone stage's settings, or a raw clip's development
+/// (`raw_camera`: the clip is a raw one, developed as that camera, whose
+/// white balance is a temperature in kelvin). The earlier one acted on the
+/// picture after the LUT, so the picture is close to what it was and not
+/// the same: a mid grey keeps its colour, and what the LUT shows near white
+/// is no longer tinted whole.
+pub fn balance_carried(
+    tone: vr180_pipeline::tone_linear::ToneSettings,
+    raw: vr180_pipeline::raw_tone::RawSettings,
+    temperature: f32,
+    tint: f32,
+    raw_camera: Option<vr180_pipeline::raw_color::RawCamera>,
+) -> (vr180_pipeline::tone_linear::ToneSettings, vr180_pipeline::raw_tone::RawSettings) {
+    let (mut tone, mut raw) = (tone, raw);
+    if temperature == 0.0 && tint == 0.0 {
+        return (tone, raw);
+    }
+    let (mireds, units) = (EARLIER_TEMPERATURE_MIREDS * temperature, EARLIER_TINT_UNITS * tint);
+    match raw_camera {
+        Some(camera) => {
+            let (shot_kelvin, shot_tint) = camera.as_shot_temperature();
+            let kelvin = raw.temperature.map_or(shot_kelvin, |k| k as f64);
+            // As many mireds toward a higher temperature, within what the
+            // development's own control takes.
+            let moved = 1.0e6 / (1.0e6 / kelvin - mireds as f64).max(20.0);
+            raw.temperature = Some((moved as f32).clamp(2000.0, 50000.0).round());
+            raw.tint = Some((raw.tint.unwrap_or(shot_tint as f32) + units).clamp(-150.0, 150.0).round());
+        }
+        // Whole numbers, as the two controls count.
+        None => {
+            tone.temperature = (tone.temperature + mireds).round().clamp(-100.0, 100.0);
+            tone.tint = (tone.tint + units).round().clamp(-100.0, 100.0);
+        }
+    }
+    (tone, raw)
 }
 
 impl Settings {
@@ -884,6 +943,22 @@ impl Settings {
         (self.fisheye_output_mode == FisheyeOutputMode::Reframe).then_some(self.reframe_aspect)
     }
 
+    /// Move what an earlier grade held in `temperature` and `tint` into the
+    /// clip's one white balance, and leave nothing in the two
+    /// ([`balance_carried`]). `raw_camera`: the clip is a raw one, developed
+    /// as that camera. Returns whether there was anything to move.
+    pub fn carry_earlier_balance(&mut self, raw_camera: Option<vr180_pipeline::raw_color::RawCamera>) -> bool {
+        if self.temperature == 0.0 && self.tint == 0.0 {
+            return false;
+        }
+        let (tone, raw) = balance_carried(self.tone, self.raw, self.temperature, self.tint, raw_camera);
+        self.tone = tone;
+        self.raw = raw;
+        self.temperature = 0.0;
+        self.tint = 0.0;
+        true
+    }
+
     /// Build a `ColorStackPlan` from the slider state. Returns
     /// identity (`ColorStackPlan::default()`) when no color knob is
     /// active and the LUT path is empty — the pipeline `any_active()`
@@ -897,11 +972,18 @@ impl Settings {
             shadow: self.shadow,
             highlight: self.highlight,
         };
+        // The colour grade's own temperature and tint are only the two eyes'
+        // trims now ("Matching Eyes", below): a clip's white balance is made
+        // in linear light (the tone stage's, or a raw clip's development),
+        // and what an earlier grade held in the two is counted into it.
         plan.color_grade = vr180_pipeline::gpu::ColorGradeParams {
-            temperature: self.temperature,
-            tint: self.tint,
+            temperature: 0.0,
+            tint: 0.0,
             saturation: self.saturation,
         };
+        let (tone, raw) = balance_carried(
+            self.tone, self.raw, self.temperature, self.tint,
+            self.raw_source.then(|| self.raw_camera.unwrap_or(vr180_pipeline::raw_color::RawCamera::X6)));
         // "Matching Eyes" inter-eye trim — applied oppositely per eye by
         // `ColorStackPlan::for_eye` at each per-eye color-stack apply site.
         plan.eye_match_ct = self.eye_match_ct;
@@ -915,7 +997,7 @@ impl Settings {
         if self.raw_source {
             plan.raw_develop = Some(vr180_pipeline::raw_tone::RawDevelop {
                 camera: self.raw_camera.unwrap_or(vr180_pipeline::raw_color::RawCamera::X6),
-                settings: self.raw,
+                settings: raw,
                 measure: vr180_pipeline::raw_tone::Measure::Wait,
             });
         }
@@ -933,11 +1015,11 @@ impl Settings {
         // back out above is made by the same stage; for every other clip it
         // is the light the picture shows. With nothing moved the stage is
         // not in the plan at all, and the clip renders as it always has.
-        if !self.raw_source && !self.tone.is_identity() {
+        if !self.raw_source && !tone.is_identity() {
             use vr180_pipeline::tone_linear::{LinearTone, ToneLight};
             let pre_stops = plan.log_exposure.take().map_or(0.0, |e| e.stops);
             plan.tone = Some(LinearTone {
-                settings: self.tone,
+                settings: tone,
                 light: if self.ilog_source { ToneLight::Scene(vr180_core::LogCurve::INSTA360_ILOG) } else { ToneLight::Shown },
                 pre_stops,
                 measure: vr180_pipeline::raw_tone::Measure::Wait,

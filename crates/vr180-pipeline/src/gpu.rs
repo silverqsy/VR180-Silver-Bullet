@@ -2383,6 +2383,11 @@ struct EyeScaleUniforms {
 /// Color-grade knobs: temperature, tint, saturation. Defaults are
 /// identity (`temperature=0, tint=0, saturation=1`). Match
 /// `_default_processing_config` in the Python app.
+///
+/// Temperature and tint act on the picture AFTER the LUT. A clip's white
+/// balance is no longer here (`tone_linear`'s, in light and ahead of the
+/// LUT): the two carry the "Matching Eyes" trims of each eye alone
+/// (`ColorStackPlan::for_eye`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ColorGradeParams {
     pub temperature: f32,
@@ -2401,8 +2406,8 @@ impl ColorGradeParams {
         self.temperature == 0.0 && self.tint == 0.0 && self.saturation == 1.0
     }
     /// White-balance portion (temperature + tint) with saturation neutral.
-    /// This is applied PRE-LUT, together with CDL — so all color adjustments
-    /// except saturation feed the LUT.
+    /// Applied after the LUT and the sharpening, ahead of the mid-detail
+    /// and the saturation.
     pub fn white_balance_only(&self) -> Self {
         Self { temperature: self.temperature, tint: self.tint, saturation: 1.0 }
     }
@@ -6947,8 +6952,7 @@ impl Device {
             intermediates.push(next);
             current_idx = Some(intermediates.len() - 1);
         }
-        // 5. Saturation — POST-LUT (the only color adjustment after the
-        // LUT). Temperature/tint were applied pre-LUT above.
+        // 5. Saturation — POST-LUT, after the temperature / tint of 3b.
         if plan.color_grade.has_saturation() {
             let next = make("sat", w, h);
             let prev = match current_idx {

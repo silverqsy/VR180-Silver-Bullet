@@ -141,3 +141,58 @@ fn the_tone_controls_reach_a_clip_as_one_stage_in_linear_light() {
     let one = with(BatchItem { x6: Some(X6ClipInfo { single_eye: true, ..x6(Some(true)) }), ..item(insv, None, 0.0) });
     assert_eq!(one.export_settings().build_color_stack().tone.map(|t| t.settings), Some(tone));
 }
+
+/// A clip has one white balance, made in linear light. What a grade held
+/// in the two sliders there were (on the picture after the LUT) is counted
+/// into it wherever the clip is rendered, and moved there for good when
+/// its colour controls are shown. Nothing reaches the colour grade's own
+/// temperature and tint but the two eyes' trims.
+#[test]
+fn a_clip_has_one_white_balance_and_an_earlier_grade_is_carried_into_it() {
+    use vr180_pipeline::tone_linear::ToneSettings;
+    // A grade from before, read from its file.
+    let old: Settings = serde_json::from_str(r#"{"temperature": 0.3, "tint": -0.2}"#).expect("parse");
+    assert_eq!((old.temperature, old.tint), (0.3, -0.2));
+    let plan = old.build_color_stack();
+    let stage = plan.tone.expect("the stage");
+    assert_eq!((stage.settings.temperature, stage.settings.tint), (27.0, -15.0));
+    assert_eq!((plan.color_grade.temperature, plan.color_grade.tint), (0.0, 0.0));
+    // With a white balance of the new kind beside it: the two add, within
+    // the control's range, and the tone controls are left as they are.
+    let both = Settings { temperature: 0.5, tone: ToneSettings { temperature: 70.0, exposure: 0.5, ..Default::default() }, ..Default::default() };
+    let stage = both.build_color_stack().tone.expect("the stage");
+    assert_eq!((stage.settings.temperature, stage.settings.tint, stage.settings.exposure), (100.0, 0.0, 0.5));
+    // Moved for good: the same stage from the settings after, and nothing
+    // left to move.
+    let mut moved = old.clone();
+    assert!(moved.carry_earlier_balance(None));
+    assert_eq!((moved.temperature, moved.tint, moved.tone.temperature, moved.tone.tint), (0.0, 0.0, 27.0, -15.0));
+    assert_eq!(moved.build_color_stack().tone.map(|t| t.settings), old.build_color_stack().tone.map(|t| t.settings));
+    assert!(!moved.carry_earlier_balance(None));
+    // A raw clip: into its development, as many mireds toward a higher
+    // temperature than the white it has, and the tint with it.
+    let camera = vr180_pipeline::raw_color::RawCamera::X6;
+    let (shot_kelvin, shot_tint) = camera.as_shot_temperature();
+    let raw = Settings { temperature: 0.3, tint: 0.1, raw_source: true, raw_camera: Some(camera), ..Default::default() };
+    let plan = raw.build_color_stack();
+    let develop = plan.raw_develop.expect("the development");
+    let kelvin = develop.settings.temperature.expect("a temperature") as f64;
+    assert!((1.0e6 / shot_kelvin - 1.0e6 / kelvin - 27.0).abs() < 0.3, "{shot_kelvin} K to {kelvin} K");
+    assert_eq!(develop.settings.tint, Some((shot_tint as f32 + 75.0 * 0.1).round()));
+    assert!(plan.tone.is_none());
+    assert_eq!((plan.color_grade.temperature, plan.color_grade.tint), (0.0, 0.0));
+    let mut moved = Settings { temperature: 0.3, tint: 0.1, ..Default::default() };
+    assert!(moved.carry_earlier_balance(Some(camera)));
+    assert_eq!((moved.raw.temperature, moved.raw.tint, moved.tone.temperature), (develop.settings.temperature, develop.settings.tint, 0.0));
+    // A still written as a linear DNG takes the white balance of the tone
+    // stage, as its neutral, and none of the tone controls.
+    let dng = Settings {
+        still_dng_mode: true,
+        tone: ToneSettings { temperature: 20.0, highlights: -50.0, ..Default::default() },
+        ..Default::default()
+    }.build_color_stack();
+    assert_eq!(dng.tone.map(|t| (t.settings, t.pre_stops)), Some((ToneSettings { temperature: 20.0, ..Default::default() }, 0.0)));
+    // The two eyes' trims are the colour grade's, as they were.
+    let trims = Settings { eye_match_ct: 0.1, ..Default::default() }.build_color_stack();
+    assert_eq!((trims.eye_match_ct, trims.color_grade.temperature, trims.tone.is_none()), (0.1, 0.0, true));
+}

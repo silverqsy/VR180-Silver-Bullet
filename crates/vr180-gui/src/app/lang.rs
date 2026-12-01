@@ -315,11 +315,6 @@ pub(super) fn tr_zh(en: &'static str) -> &'static str {
         "Toward magenta above zero, toward green below, in a raw converter's tint units. A change of the light itself, ahead of the LUT."
             => "大于零偏洋红，小于零偏绿，单位与 raw 转换器的色调相同。直接改变光本身，在 LUT 之前进行。",
         "Reset white balance" => "重置白平衡",
-        "White balance (earlier)" => "白平衡（旧）",
-        "Temperature (earlier)" => "色温（旧）",
-        "Tint (earlier)" => "色调（旧）",
-        "From a grade made before the white balance above existed. They work on the picture after the LUT; the two above work in linear light, ahead of it. Reset takes them away."
-            => "来自上方“白平衡”出现之前做的调色。它们作用在 LUT 之后的画面上，上方的两个在 LUT 之前的线性光里工作。按重置即可去掉。",
         "Lift" => "提升",
         "Gamma" => "伽马",
         "Gain" => "增益",
@@ -332,7 +327,7 @@ pub(super) fn tr_zh(en: &'static str) -> &'static str {
         "Sharpen" => "锐化",
         "Radius" => "半径",
         "Reset tone" => "重置影调",
-        "Reset color" => "重置色彩",
+        "Reset saturation" => "重置饱和度",
         // Blackmagic RAW (the SDK's colour processing)
         "Reset to clip" => "恢复素材原值",
         "Developed by the Blackmagic RAW SDK from the sensor data — these replace the Tone and White balance controls for this camera. A dot marks a value changed from the clip's."

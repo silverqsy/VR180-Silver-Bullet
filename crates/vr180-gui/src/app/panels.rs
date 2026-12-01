@@ -341,6 +341,12 @@ impl App {
     }
 }
 
+/// A slider whose effective drag is scaled by `1/zoom` when zoomed in
+/// (`zoom > 1`), giving sub-pixel-fine value control for alignment while
+/// the slider still spans the full range. At `zoom == 1` it's a plain
+/// slider. The trick: after egui maps the cursor position to a value, we
+/// keep only `1/zoom` of this frame's change, so the value creeps at
+/// `1/zoom` of cursor speed.
 pub(super) fn fine_slider(
     ui: &mut egui::Ui,
     zoom: f32,

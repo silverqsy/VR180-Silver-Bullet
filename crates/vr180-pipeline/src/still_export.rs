@@ -286,9 +286,10 @@ fn mul3v(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
      m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2]]
 }
 
-/// The stack's white-balance stage as linear-sRGB white multipliers: the
-/// shader scales the ENCODED channels by `k = (1+0.3T, 1−0.3t, 1−0.3T)`,
-/// which is `k^2.2` on linear values to first order.
+/// The colour grade's temperature and tint (the two eyes' trims) as
+/// linear-sRGB white multipliers: the shader scales the ENCODED channels by
+/// `k = (1+0.3T, 1−0.3t, 1−0.3T)`, which is `k^2.2` on linear values to
+/// first order.
 fn wb_linear_gains(temperature: f32, tint: f32) -> [f32; 3] {
     let k = [1.0 + 0.30 * temperature, 1.0 - 0.30 * tint, 1.0 - 0.30 * temperature];
     [k[0].max(1e-3).powf(2.2), k[1].max(1e-3).powf(2.2), k[2].max(1e-3).powf(2.2)]
@@ -306,9 +307,13 @@ pub fn grade_metadata(plan: &ColorStackPlan, develop: &DevelopParams, color: &Dn
     // camera pixel p as B·(p ⊘ n') with B = M·diag(n) (B·1 = 1). For the
     // scene neutral p = n to come out as the stack's white `m`:
     // n ⊘ n' = B⁻¹·m = (M⁻¹·m) ⊘ n  ⇒  n' = n ⊘ ((M⁻¹·m) ⊘ n).
-    let (t, ti) = (plan.color_grade.temperature, plan.color_grade.tint);
-    if t != 0.0 || ti != 0.0 {
-        let m = wb_linear_gains(t, ti);
+    // The stack's white: what the white balance of its tone stage makes of
+    // a grey, in light (`tone_linear::balance_matrix`).
+    let balance = plan.tone.as_ref()
+        .filter(|stage| stage.settings.temperature != 0.0 || stage.settings.tint != 0.0)
+        .map(|stage| crate::tone_linear::balance_matrix(stage.light, stage.settings.temperature, stage.settings.tint));
+    if let Some(balance) = balance {
+        let m = balance.map(|row| row[0] + row[1] + row[2]);
         let cam_to_srgb = raw_develop::camera_to_srgb_matrix(color, WhiteBalance::AsShot);
         if let Some(inv) = inv3(&cam_to_srgb) {
             let u = mul3v(&inv, m);
@@ -350,6 +355,13 @@ pub fn grade_metadata(plan: &ColorStackPlan, develop: &DevelopParams, color: &Dn
     if (plan.eye_scale - 1.0).abs() > 1e-6 { out.dropped.push("eye scale"); }
     if plan.auto_eye_match.is_some() { out.dropped.push("automatic eye matching"); }
     if plan.log_exposure.is_some() { out.dropped.push("log exposure"); }
+    // Of the tone stage a DNG carries the white balance alone.
+    if plan.tone.as_ref().is_some_and(|stage| {
+        let rest = crate::tone_linear::ToneSettings { temperature: 0.0, tint: 0.0, ..stage.settings };
+        !rest.is_identity() || stage.pre_stops != 0.0
+    }) {
+        out.dropped.push("tone controls");
+    }
     out
 }
 
@@ -702,14 +714,35 @@ mod tests {
     fn warmer_temperature_lowers_the_red_neutral() {
         // +temperature = warmer render: the developer divides by the neutral,
         // so the red neutral must drop relative to green (and blue rise).
-        let mut plan = ColorStackPlan::default();
-        plan.color_grade = ColorGradeParams { temperature: 0.5, tint: 0.0, saturation: 1.0 };
-        let g = grade_metadata(&plan, &DevelopParams::default(), &x6_color());
+        use crate::tone_linear::{LinearTone, ToneLight, ToneSettings};
+        let balanced = |temperature: f32, tint: f32| {
+            let mut plan = ColorStackPlan::default();
+            plan.tone = Some(LinearTone {
+                settings: ToneSettings { temperature, tint, ..Default::default() },
+                light: ToneLight::Shown, pre_stops: 0.0, measure: crate::raw_tone::Measure::Wait,
+            });
+            grade_metadata(&plan, &DevelopParams::default(), &x6_color())
+        };
+        let g = balanced(45.0, 0.0);
         let n = x6_color().as_shot_neutral;
         assert!(g.graded);
         assert_eq!(g.as_shot_neutral[1], 1.0);
         assert!(g.as_shot_neutral[0] / g.as_shot_neutral[1] < n[0] / n[1], "{:?}", g.as_shot_neutral);
         assert!(g.as_shot_neutral[2] / g.as_shot_neutral[1] > n[2] / n[1], "{:?}", g.as_shot_neutral);
+        // Toward magenta: the developer has less green to divide by, so the
+        // red and the blue neutral both fall against green.
+        let m = balanced(0.0, 40.0);
+        assert!(m.as_shot_neutral[0] < n[0] / n[1] && m.as_shot_neutral[2] < n[2] / n[1], "{:?}", m.as_shot_neutral);
+        // Neither moved: the camera's neutral, and no grade (a stage that
+        // only tones carries nothing into a DNG).
+        let none = balanced(0.0, 0.0);
+        assert!(!none.graded);
+        assert_eq!(none.as_shot_neutral, n);
+        // The colour grade's own temperature is the two eyes' trim, baked
+        // into the pixels: not the frame's white.
+        let mut trim = ColorStackPlan::default();
+        trim.color_grade = ColorGradeParams { temperature: 0.5, tint: 0.0, saturation: 1.0 };
+        assert_eq!(grade_metadata(&trim, &DevelopParams::default(), &x6_color()).as_shot_neutral, n);
     }
 
     #[test]

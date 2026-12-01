@@ -7081,15 +7081,45 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       trailer has a log of the camera's exposure with a number that
       looks like a colour temperature: not verified, not used.
     - **The interface.** Color panel: "White balance" (Temperature, Tint,
-      Reset white balance) above "Tone", wherever Tone is offered (not a
-      raw clip, not a still written as a linear DNG, not Blackmagic RAW).
-      Reset tone leaves the white balance alone. The two there were
-      (`Settings::temperature`, `tint`, −1..1, the colour grade's) are
-      shown as "White balance (earlier)" only while a grade holds a
-      value in one, as the CDL's Shadow / Highlight are (item 37); for a
-      raw clip and a DNG still they are as they were. Saturation stays.
-      The preview probe's `VR180_PROBE_TONE` takes the two as a seventh
-      and an eighth value.
+      Reset white balance) above "Tone" for every clip that is not raw
+      and not Blackmagic RAW; a still written as a linear DNG has it
+      without Tone. Reset tone leaves the white balance alone. The
+      preview probe's `VR180_PROBE_TONE` takes the two as a seventh and
+      an eighth value.
+    - **ONE WHITE BALANCE (the user, on seeing it the same day: put it in
+      the place of the old one, there are not to be two).** The two
+      sliders there were are gone from the panel, for a raw clip as well
+      (its development has its own); "Reset color" is "Reset saturation".
+      `Settings::temperature` / `tint` stay as fields to read a grade
+      saved before, and nothing sets them. `decoder::balance_carried`
+      counts what they hold into the clip's white balance:
+      `EARLIER_TEMPERATURE_MIREDS` (90) mireds and `EARLIER_TINT_UNITS`
+      (75) units for a whole unit of them, added to the tone stage's two
+      (whole numbers, within ±100), or for a raw clip to its
+      development: as many mireds from the temperature it has (the
+      camera's as shot where none is set), and the tint. The two factors
+      are what moves a mid grey as far through the camera's LUT, measured
+      on the grey of the clip below: temperature ±0.3 → red to blue 1.048
+      and 0.733, 27 mireds → 1.050 and 0.726; tint ±0.3 → green against
+      red and blue 0.899 and 1.076, 27 units → 0.890 and 1.102 (so 75 a
+      unit, not 90). `build_color_stack` goes by the carried values, and
+      the colour grade's own temperature and tint are zero there: the
+      stage of the stack (3b, after the LUT and the sharpening) now
+      carries the two eyes' "Matching Eyes" trims and nothing else. The
+      panel moves the values for good the first time a clip's colour
+      controls are drawn (`Settings::carry_earlier_balance`). **A DNG
+      still:** `restrict_to_dng_metadata` keeps the tone stage with its
+      white balance alone, and `still_export::grade_metadata` makes the
+      DNG's neutral of what that white balance does to a grey
+      (`balance_matrix` of the light the still shows), where it used the
+      colour grade's two; a tone stage that holds more is reported as
+      "tone controls" among what a DNG leaves out. Two comments in
+      `gpu.rs` that put the old stage ahead of the LUT were wrong (the
+      three places that run the stack all have it after) and are
+      corrected. Test: `a_clip_has_one_white_balance_and_an_earlier_
+      grade_is_carried_into_it`; `warmer_temperature_lowers_the_red_
+      neutral` now through the tone stage. Tests braw 6, core 63, fisheye
+      93, gui 96, pipeline 334.
     - **Checked.** Tests: `the_white_balance_moves_the_white_and_keeps_
       a_greys_luminance` (the identity at zero, a grey's luminance, the
       direction, more for more, the white balanced for comes out
@@ -7097,8 +7127,8 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       `the_stage_balances_the_light_of_the_codes` (the matrix of the
       decoded light at every level, a colour, with the exposure), the
       GPU stage against its CPU twin with three white balance cases in
-      each light. Tests braw 6, core 63, fisheye 93, gui 95, pipeline
-      334. A daylight I-Log clip through the export harness with the
+      each light. Tests then: braw 6, core 63, fisheye 93, gui 95,
+      pipeline 334. A daylight I-Log clip through the export harness with the
       camera's LUT, one frame, −40 | +40 against the earlier −0.3 |
       +0.3: a grey dashboard (red to blue 0.876) 0.666 | 1.137 against
       0.733 | 1.048; the sky, which the LUT shows at 0.960, a red to blue

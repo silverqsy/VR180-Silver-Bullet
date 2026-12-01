@@ -277,13 +277,21 @@ picture, the order of the eyes and the stabilization were right with the
   daylight clip at −40 and +40: a grey dashboard goes from a red to blue
   of 0.88 to 0.67 and 1.14, and a sky the LUT shows just under white
   stays just under white (0.975 and 1.03).
-- **The two sliders this takes the place of** multiplied red and blue in
-  the picture after the LUT. What the LUT had brought up to white took
-  the colour whole and was cut off at the top: the same sky at −0.3 and
-  +0.3 came to a red to blue of 0.88 and 1.14, with a channel at the
-  limit over 1 to 1.5 % of the frame. A grade that holds a value in one
-  of them keeps it, and shows the two as "(earlier)" until its colour
-  section is reset. Saturation is where it was.
+- **A clip has this one white balance.** The two sliders it takes the
+  place of multiplied red and blue in the picture after the LUT. What
+  the LUT had brought up to white took the colour whole and was cut off
+  at the top: the same sky at −0.3 and +0.3 came to a red to blue of
+  0.88 and 1.14, with a channel at the limit over 1 to 1.5 % of the
+  frame. They are gone from the Color panel, for a raw clip as well,
+  whose development has its own temperature and tint. A grade that was
+  saved with a value in one has it carried over: into the white balance
+  above, or into a raw clip's development, by the amount that moves a
+  mid grey as far (0.3 of the old temperature is 27 of the new, 0.3 of
+  the old tint 23). Its picture is then close to what it was and not
+  the same: what the LUT shows near white is no longer tinted whole. A
+  still written as a linear DNG takes this white balance as its neutral,
+  as it took the old one. Saturation is where it was, and its button is
+  now Reset saturation.
 
 ### Opening clips: the window does not wait
 
