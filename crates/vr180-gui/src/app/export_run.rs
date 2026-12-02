@@ -237,6 +237,27 @@ impl App {
             .join(format!("{stem}_{}", if original { "OriginalDNG" } else { "DNG" }))
     }
 
+    /// An HDR clip's file: `<stem>_Lens_HDR.aivu`, an Apple Immersive Video
+    /// file of its lens frame, whatever codec the options name.
+    pub(super) fn hdr_output_for(source: &std::path::Path) -> PathBuf {
+        let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("output");
+        source.with_file_name(format!("{stem}_Lens_HDR.aivu"))
+    }
+
+    /// Where an HDR clip's lens frame is written before it is put into its
+    /// Apple Immersive Video file `output`: beside it.
+    pub(super) fn hdr_part_for(output: &std::path::Path) -> PathBuf {
+        output.with_extension("part.mp4")
+    }
+
+    /// Whether a clip is exported as HDR under `opts`: the switch is on for
+    /// a clip that can be the file ([`crate::decoder::Settings::hdr_on`]),
+    /// and the run writes its view as a video (a raw clip's DNG frames are
+    /// not one).
+    pub(crate) fn exports_hdr(settings: &crate::decoder::Settings, source_kind: vr180_pipeline::SourceKind, opts: &ExportOptions) -> bool {
+        settings.hdr_on() && !source_kind.is_still() && !(source_kind.is_raw_video() && opts.raw_dng_sequence)
+    }
+
     /// `<source_stem>_SBS.<png|jpg|dng>` next to the source (stills).
     pub(super) fn default_still_output_for(source: &std::path::Path, format: StillFormatChoice) -> PathBuf {
         let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("output");
@@ -271,8 +292,15 @@ impl App {
         // the options; either way `open_h265_encoder` falls back to libx265
         // if NVENC can't be opened. macOS always uses VideoToolbox.
         use vr180_pipeline::encode::EncoderBackend;
+        // An HDR clip is written for an Apple Immersive Video file: its lens
+        // frame, whatever view it is looked at in, as 10-bit H.265, the
+        // picture PQ codes in P3 primaries (`spawn_export_job` puts the
+        // result into the file; a joined run its parts).
+        let hdr = Self::exports_hdr(settings, source_kind, opts);
+        let lens_view;
+        let settings = if hdr { lens_view = settings.as_lens_frame(); &lens_view } else { settings };
         // Spatial video where this clip can be one; H.265 where it cannot.
-        let codec = opts.codec_for(settings, source_kind.is_still());
+        let codec = if hdr { ExportCodec::H265 } else { opts.codec_for(settings, source_kind.is_still()) };
         let backend = match (codec, cfg!(target_os = "macos")) {
             (ExportCodec::H265 | ExportCodec::Spatial, true) => EncoderBackend::VideoToolbox,
             (ExportCodec::H265 | ExportCodec::Spatial, false) =>
@@ -353,6 +381,10 @@ impl App {
                 if projection == vr180_pipeline::fisheye_export::FisheyeExportProjection::Fisheye { (w.min(h), w.min(h)) } else { (w, h) }
             });
         let mut color_stack = settings.build_color_stack();
+        // The plan's HDR stage is the preview's soft proof: an HDR export
+        // writes the picture itself, and no other export has the stage.
+        color_stack.hdr = color_stack.hdr.filter(|_| hdr)
+            .map(|stage| vr180_pipeline::hdr_out::HdrOut { target: vr180_pipeline::hdr_out::HdrTarget::Pq, ..stage });
         // Automatic eye-exposure matching is an X6 feature (independent
         // per-sensor AE); never let the persisted flag leak onto other sources.
         if !matches!(source_kind, vr180_pipeline::SourceKind::Insta360Insv) {
@@ -384,8 +416,9 @@ impl App {
                 opts.effective_h265_mbps(settings.reframe_aspect_if_active(), fps, settings.single_eye)
                     .saturating_mul(1000),
                 // A spatial video is always Main10; so is a raw video clip
-                // (its eyes are 16-bit all the way through the grade).
-                if codec == ExportCodec::Spatial || source_kind.is_raw_video() { 10 } else { opts.h265_bit_depth },
+                // (its eyes are 16-bit all the way through the grade), and
+                // an HDR picture (8 bits do not hold a PQ signal).
+                if codec == ExportCodec::Spatial || source_kind.is_raw_video() || hdr { 10 } else { opts.h265_bit_depth },
             ),
             ExportCodec::ProRes => {
                 // The encoder ignores bitrate for ProRes but the config
@@ -405,6 +438,9 @@ impl App {
             source_kind,
             audio_track: match settings.audio_format {
                 crate::decoder::AudioFormat::Stereo    => vr180_pipeline::fisheye_export::AudioTrack::Stereo,
+                // (A sound field in an Apple Immersive Video file is Apple
+                // Positional Audio, as in a joined one: an HDR clip's.)
+                crate::decoder::AudioFormat::Ambisonic if hdr => vr180_pipeline::fisheye_export::AudioTrack::Apac,
                 crate::decoder::AudioFormat::Ambisonic => vr180_pipeline::fisheye_export::AudioTrack::Ambisonic,
                 // No APAC encoder on Windows: a persisted/carried-over Apac
                 // becomes Ambisonic here too, so the export does not depend
@@ -508,7 +544,7 @@ impl App {
     /// which compute stab inside `export_fisheye`.
     pub(super) fn spawn_export_job(
         &mut self,
-        cfg: vr180_pipeline::fisheye_export::FisheyeExportConfig,
+        mut cfg: vr180_pipeline::fisheye_export::FisheyeExportConfig,
         eac_stab: Option<(crate::decoder::Settings, usize)>,
     ) {
         let output_path = cfg.output_path.clone();
@@ -517,6 +553,19 @@ impl App {
         let writes = run_output(self.take_run, cfg.source_kind, &self.batch_opts.unwrap_or(self.export_opts));
         let take_job = match writes { RunOutput::Take(job) => Some(job), _ => None };
         let raw_frames = writes == RunOutput::DngFrames;
+        // An HDR clip exported by itself: its lens frame goes to a part
+        // beside the output, and the part into the Apple Immersive Video
+        // file once it is whole (a joined run does that for all its parts
+        // at its end). The item's bar keeps a tenth for that second step.
+        let hdr_part = (writes == RunOutput::Video && cfg.color_stack.writes_hdr() && self.join_run.is_none()).then(|| {
+            cfg.output_path = Self::hdr_part_for(&output_path);
+            cfg.output_path.clone()
+        });
+        let with_wrap = hdr_part.is_some();
+        let shared = move |p: vr180_pipeline::fisheye_export::ExportProgress| if with_wrap {
+            vr180_pipeline::fisheye_export::ExportProgress { total_frames: p.total_frames + p.total_frames / 10, ..p }
+        } else { p };
+        let final_output = output_path.clone();
 
         // Stop preview playback when it reads the SAME file as the export
         // (they'd race on the decoder / file). Previewing a DIFFERENT clip
@@ -536,8 +585,10 @@ impl App {
         let cancel_for_thread = cancel.clone();
         let pipeline = self.export_device();
         let progress_tx2 = progress_tx.clone();
+        let progress_tx3 = progress_tx.clone();
+        let (cancel_for_wrap, stopped) = (cancel.clone(), cancel.clone());
         let handle = std::thread::spawn(move || {
-            if let Some((settings, n_frames)) = eac_stab {
+            let exported = if let Some((settings, n_frames)) = eac_stab {
                 // GoPro EAC: compute the same per-eye stab the preview uses,
                 // then run the EAC export. build_per_eye_frames_multi is
                 // empty when stabilization + RS are both off → identity.
@@ -550,7 +601,7 @@ impl App {
                 ).unwrap_or_default();
                 vr180_pipeline::fisheye_export::export_eac(
                     pipeline, cfg, per_eye,
-                    move |p| { let _ = progress_tx.try_send(p); },
+                    move |p| { let _ = progress_tx.try_send(shared(p)); },
                     cancel_for_thread,
                 )
             } else if cfg.source_kind.is_still() {
@@ -604,9 +655,31 @@ impl App {
             } else {
                 vr180_pipeline::fisheye_export::export_fisheye(
                     pipeline, cfg,
-                    move |p| { let _ = progress_tx2.try_send(p); },
+                    move |p| { let _ = progress_tx2.try_send(shared(p)); },
                     cancel_for_thread,
                 )
+            };
+            let Some(part) = hdr_part else { return exported };
+            exported?;
+            let wrapped = vr180_pipeline::join::wrap_immersive(&part, &final_output, |p| {
+                let _ = progress_tx3.try_send(vr180_pipeline::fisheye_export::ExportProgress {
+                    frame_idx: p.total_frames + p.frame_idx / 10, total_frames: p.total_frames + p.total_frames / 10, ..p
+                });
+            }, cancel_for_wrap);
+            match wrapped {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&part);
+                    Ok(())
+                }
+                // Stopped or skipped by the user: nothing is left behind.
+                Err(e) if stopped.load(std::sync::atomic::Ordering::SeqCst) => {
+                    let _ = std::fs::remove_file(&part);
+                    Err(e)
+                }
+                // The lens frame took the whole export to write: it stays,
+                // and the reason says where.
+                Err(e) => Err(vr180_pipeline::Error::Ffmpeg(format!(
+                    "{e} (the clip's lens frame is kept: {})", part.file_name().and_then(|n| n.to_str()).unwrap_or("the part")))),
             }
         });
         tracing::info!("export: spawned worker → {}", output_path.display());
@@ -715,6 +788,7 @@ impl App {
             RunOutput::Still => Self::default_still_output_for(&item.path, opts.still_format),
             RunOutput::Take(job) => Self::take_job_dir_for(&item.path, job),
             RunOutput::DngFrames => Self::default_frames_dir_for(&item.path, false),
+            RunOutput::Video if Self::exports_hdr(&item.export_settings(), item.source_kind, opts) => Self::hdr_output_for(&item.path),
             RunOutput::Video => Self::default_output_for(&item.path, opts.codec_for(&item.export_settings(), false), item.single_eye(),
                 item.settings.lens_frame_view(item.source_kind)),
         };
@@ -1229,8 +1303,13 @@ impl App {
             let sharp_dims = self.clip.as_ref()
                 .and_then(|c| c.sharp_eye(self.settings.insv_view))
                 .map(|side| (if single_eye { side } else { side * 2 }, side));
+            // The loaded clip is exported as HDR: an Apple Immersive Video
+            // file of its lens frame, whatever view and codec are chosen. The
+            // window then offers that frame's sizes, and says so.
+            let hdr_clip = self.clip.as_ref().is_some_and(|c| Self::exports_hdr(&self.worker_settings(), c.source_kind, &self.export_opts));
             // The Lens Space view: a lens frame, or the equidistant disc.
-            let lens_space = self.lens_space_out();
+            let lens_space = if hdr_clip { Some(crate::decoder::LensSpaceLens::Camera) } else { self.lens_space_out() };
+            let reframe = self.settings.reframe_aspect_if_active().filter(|_| !hdr_clip);
             egui::Window::new(tr("Export format"))
                 .collapsible(false)
                 .resizable(false)
@@ -1238,8 +1317,12 @@ impl App {
                 .open(&mut open)
                 .show(ctx, |ui| {
                     ui.set_min_width(360.0);
+                    if hdr_clip {
+                        ui.label(RichText::new(tr(HDR_FORMAT_NOTE)).small().color(Color32::from_rgb(230, 190, 90)));
+                        ui.separator();
+                    }
                     Self::export_options_ui(ui, &mut self.export_opts, "export",
-                        self.settings.reframe_aspect_if_active(),
+                        reframe,
                         (self.settings.reframe_hfov_deg, self.settings.reframe_defish),
                         clip_fps, is_still, native_dims, sharp_dims, lens_space,
                         self.settings.stabilize, single_eye, raw_video);

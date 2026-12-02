@@ -321,6 +321,7 @@ impl BatchItem {
     pub(super) fn export_settings(&self) -> crate::decoder::Settings {
         let mut s = if self.single_eye() { self.settings.for_single_eye() } else { self.settings.clone() };
         s.ilog_source = self.ilog();
+        s.hdr_source = crate::decoder::hdr_possible(self.source_kind, &self.settings, self.single_eye());
         s.raw_source = self.source_kind.is_raw_video();
         s.raw_camera = s.raw_source.then(|| vr180_pipeline::x6_raw::camera_at(&self.path));
         s

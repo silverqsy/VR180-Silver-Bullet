@@ -7158,6 +7158,147 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
     - **WINDOWS.** Shared code and one shader (`tone_linear.wgsl`: three
       more rows in its uniform). Nothing gated. Not compiled there.
 
+70. **HDR output for Apple Vision Pro (2026-12-02, Mac; on `main` after
+    2.6.1 was prepared).** The user: an HDR output for the headset,
+    previewed on an ordinary screen as the headset will show it (its peak
+    is low: the screen need not show HDR itself), as a switch among the
+    colour controls; and, once the measurements below were in: with the
+    switch on, a clip by itself is written as an Apple Immersive Video
+    file too.
+    - **What the headset does: measured, not read.** The user looked at
+      charts made for this on a headset. Two kinds: neutral PQ patches,
+      each with a square a sixth of a stop darker in its middle ("the
+      largest number whose square is still seen"), in every form of file
+      the app writes; and files whose picture is PQ-tagged and SDR-tagged
+      in turns of two seconds (ONE video track with two sample
+      descriptions, each with its own `colr`: AVFoundation decodes and
+      plays it, Apple's validator takes it, and the headset follows the
+      change), so an SDR level is found on the PQ scale as the patch
+      that does not change at the switch. Two immersive videos cannot be
+      put side by side on the headset, and brightness is not remembered
+      across a change of file; the background of such a chart has to be
+      black in both turns. What came of it:
+      - An Apple Immersive Video file's PQ signal is shown in absolute
+        nits and cut off at **108**: the same for the reference form
+        (MV-HEVC) and for the form this app writes (two eyes side by
+        side).
+      - An SDR file's white is shown at about **64** nits (between 61
+        and 68) and half its signal at about 13.5: a curve near gamma
+        2.2 (2.0 to 2.5), and not the 1.96 of Apple's Rec.709 video
+        curve, which would have read 16.5.
+      - A VR180 movie (the app's `.mp4`, half-equirectangular, APMP)
+        with a PQ signal is rolled off by the system itself: 108 nits of
+        signal come out as bright as SDR white, about 11 nits as bright
+        as SDR 50 %, and patches are told apart up to 2000 nits. `mdcv`
+        and `clli` boxes that state 108 nits change nothing.
+      - So an HDR picture mastered for the headset's range reaches it as
+        written only in an Apple Immersive Video file, and there are
+        three quarters of a stop above an SDR file's white.
+      What is published: Apple names HDR10, HLG and Dolby Vision for the
+      headset; a stereo Dolby Vision stream is Profile 20, which no
+      encoder here writes; Apple's own immersive files are plain HEVC
+      Main 10 with `colr` (12, 16, 1), no Dolby Vision configuration and
+      no static HDR metadata, and three trade sources give 108 nits.
+    - **The stage** (`hdr_out.rs`, `shaders/hdr_out.wgsl`,
+      `ColorStackPlan::hdr`; stage 5b of `record_color_stack`, after the
+      saturation and ahead of the eye scale, at 8 and at 16 bits). It
+      takes the SDR picture every other stage has rendered: codes on a
+      2.2 curve are light, 1 = SDR white (`SDR_GAMMA`); with `m` the
+      largest of the three channels, light above the knee (`KNEE`, half
+      of white) becomes `m + (P − 1)·((m − k)/(1 − k))²`, `P` =
+      `PEAK_NITS` (108) over the white level, and the three channels take
+      that gain together; times the white level (`SDR_WHITE_NITS` 64 by
+      default, `WHITE_NITS_RANGE` 40 to 108) it is nits. `HdrTarget::Pq`
+      writes them as a file holds them (to P3-D65, the PQ curve);
+      `HdrTarget::Proof` as an ordinary screen can show them (over the
+      peak, back on the 2.2 curve). Under the knee the picture is the SDR
+      export as the headset shows it, exactly; white becomes the peak; a
+      highlight keeps its colour; at a white level of 108 the stage
+      writes the SDR picture. It is NOT a rendering of the scene's light:
+      the highlights are what the grade presses against white, spread
+      out again. (Nothing above code 1 survives any stage of the stack,
+      which works in `Rgba16Unorm`; a rendering from a raw clip's own
+      light with a longer shoulder would be another stage, in its
+      development.) The stage's own shader is new; no other kernel's
+      text changed.
+    - **The encoder.** `encode::VideoColour { Rec709, P3Pq }`:
+      `H265Encoder::create_with_colour`, `create_zero_copy_vt_p010_as`
+      and `open_h265_encoder_as` state it (stream and `colr`); the names
+      there were are wrappers that state Rec.709, so no caller changed
+      that has no HDR. `FisheyeExportConfig::video_colour()` goes by the
+      plan (`ColorStackPlan::writes_hdr`), and `check_hdr_output()`
+      refuses an HDR picture that is not bound for VideoToolbox H.265 at
+      10 bits on macOS, before a frame is rendered. The Y'CbCr is
+      BT.709's as before (the compose shaders are untouched), which is
+      what `colr` (12, 16, 1) says. No `mdcv` / `clli` is written.
+    - **The file.** `join::wrap_immersive(part, output, …)`: one Lens
+      Space file written again as an Apple Immersive Video file by
+      `aivu_wrap`, the part its own joined file (picture and sound packet
+      for packet, one camera; item 38's helper, unchanged: it keeps a
+      part's colour description). A joined file of HDR clips is made as
+      any joined Apple Immersive Video file; `join::Mismatch::Hdr`:
+      parts are all HDR or none.
+    - **The app.** `Settings::hdr`, `hdr_white_nits` (saved with the
+      clip, its kind's template, a project); `hdr_source` (never saved:
+      `decoder::hdr_possible` = on a Mac, not a still, two eyes, a lens a
+      lens frame can be written from); `Settings::hdr_on()`. The plan
+      `build_color_stack` makes has the proof; `App::exports_hdr` and
+      `build_export_cfg` make an HDR clip's export: the Lens Space view
+      through the camera's lens whatever view is chosen
+      (`Settings::as_lens_frame`), H.265 at 10 bits whatever the Export
+      format window names, the stage's target `Pq`, a sound field as
+      Apple Positional Audio. `spawn_export_job` writes the lens frame to
+      `<stem>_Lens_HDR.part.mp4` beside the output and wraps it into
+      `<stem>_Lens_HDR.aivu` (`hdr_output_for`, `hdr_part_for`; the part
+      goes when the file is made or the run is stopped, and stays, named
+      in the error, when the wrap fails); a joined run's parts are
+      `NN_<stem>_Lens_HDR.mp4` and its file `…_Joined_Lens_HDR.aivu`. A
+      raw clip's DNG frames and the frame DNG of its snapshot have no HDR
+      in them. Color panel: the section "HDR (Apple Vision Pro)" at its
+      top (the switch, White level with the stops of room it leaves, a
+      note; disabled with the reason on a clip that cannot be the file or
+      on a system that cannot write it); the Export format window says
+      what an HDR clip is exported as and offers the lens frame's sizes.
+      The preview with "Match QuickTime" on takes the proof as it is. A
+      snapshot taken with the switch on saves the proof.
+    - **Checked.** The stage on the GPU against the f64 arithmetic for
+      every 16-bit code, both targets: within 6 of 65535; its place after
+      the grade; the curve (under the knee the SDR export's nits, white
+      at the peak, rising, one slope at the knee, colour kept); the PQ
+      curve and the matrix against published values. The app's side:
+      the saved settings, which clips take the switch, the export of an
+      HDR clip in each view, the names, the refusal of a mixed join,
+      both languages. Exports through the harness, a lens frame of each
+      kind as SDR and as HDR at 10 bits: an Insta360 I-Log clip, an Osmo
+      360 clip, a GoPro `.360` and a raw take read from its enhanced
+      frames at 13120 × 6560 (2430 frames, through
+      `App::build_export_cfg` itself with the mount it detects: the
+      take was shot upside down). Each HDR file: `colr` (12, 16, 1), an
+      HDR track to AVFoundation, valid to Apple's validator; and its
+      picture is the SDR export's taken through the arithmetic above (a
+      frame averaged over 4 × 4 pixels: median difference 0.7 to 1.8 of
+      a 10-bit code, mean under 0.3; with a wrong white level 9). 8 bits,
+      the software encoder and ProRes are refused. Two HDR parts join
+      into one file (two cameras, valid); an HDR part and an SDR one do
+      not. With the switch off nothing moves: every stored list on the
+      item's commit, the app closed: exports 150 lines, previews 191 on
+      the debug build and 59 on the release build, each the stored one.
+      Tests: braw 6, core 63, fisheye 93, gui 102, pipeline 344.
+    - **Not done.** Not seen in the window (the switch, the slider, the
+      proof live). No HDR export of real footage has been looked at on a
+      headset: what was looked at there are the charts. The proof is on
+      the 2.2 curve the headset's SDR was measured at, on a screen that
+      is taken as one; it is not colour-managed to the screen. Blackmagic
+      RAW, QooCam and generic side-by-side clips take the same stage and
+      encoder path and were not run. The rate of a 13120 × 6560 export
+      is that of the SDR one (1.5 frames a second from enhanced frames).
+    - **WINDOWS.** The stage, the settings and the tests are shared code
+      (one new shader); the switch is not offered there
+      (`hdr_possible` is false off macOS), `wrap_immersive` returns an
+      error there like `join_immersive`, and the NVENC and Windows-gated
+      callers still open their encoders by the old names. Not compiled
+      there.
+
 27. **2.5.5 release (2026-11-07, Mac) — PUBLISHED: tag `v2.5.5` @ `90f11b7`
    (`gh release edit v2.5.5 --draft=false --latest`; assets = DMG + mac app
    zip + darwin-only `latest.json`, live at `releases/latest/download/latest.json`

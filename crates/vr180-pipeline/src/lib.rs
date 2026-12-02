@@ -37,6 +37,7 @@ pub mod fisheye_export;
 pub mod frame_timeline;
 pub mod stereo_align;
 pub mod gpu;
+pub mod hdr_out;
 pub mod helpers;
 pub mod imu;
 pub mod insv_imu;

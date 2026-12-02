@@ -135,6 +135,11 @@ pub(super) fn join_enhanced_note(name: &str, zh: bool) -> String {
 pub(super) fn join_mismatch_text(a: &str, b: &str, why: vr180_pipeline::join::Mismatch, zh: bool) -> String {
     use vr180_pipeline::join::Mismatch as M;
     match why {
+        M::Hdr => if zh {
+            format!("{a} 和 {b} 一个开了 HDR，一个没开：合成文件里的片段必须全部是 HDR，或者全部不是。请把每个片段的 HDR 开关设成一样。")
+        } else {
+            format!("{a} and {b}: one has HDR on and the other has not. The clips of a joined file are all HDR or none: set the HDR switch alike for every clip.")
+        },
         M::Frame((w, h), (w2, h2)) => if zh {
             format!("{a} 的输出尺寸是 {w} × {h}，{b} 是 {w2} × {h2}。合成需要同一尺寸：请在“格式”里选一个所有片段都适用的尺寸。")
         } else {
@@ -189,8 +194,14 @@ impl App {
             // A part is named as the clip's own export would be, with its
             // place in front: what is left behind when no file is joined
             // can be used as it is.
-            let own = Self::default_output_for(&item.path, opts.codec_for(&item.export_settings(), false), item.single_eye(),
-                item.settings.lens_frame_view(item.source_kind));
+            // (An HDR clip's part is its lens frame as H.265, whatever
+            // view and codec are chosen.)
+            let own = if Self::exports_hdr(&item.export_settings(), item.source_kind, opts) {
+                Self::hdr_output_for(&item.path).with_extension("mp4")
+            } else {
+                Self::default_output_for(&item.path, opts.codec_for(&item.export_settings(), false), item.single_eye(),
+                    item.settings.lens_frame_view(item.source_kind))
+            };
             parts.push((item.path.clone(), format!("{:02}_{}", k + 1, clip_label(&own))));
         }
         let (immersive, enhanced, check) = Self::join_enhanced_plan(&self.batch, run, exports)?;
@@ -202,6 +213,11 @@ impl App {
         })?;
         // (The parts agree on it: a lens frame beside anything else is another view.)
         let mut output = joined_output_for(&head.path, opts.codec_for(&head.export_settings(), false), head.single_eye(), immersive);
+        // (HDR clips: all of the run's are, and the file says so in its name.)
+        if immersive && Self::exports_hdr(&head.export_settings(), head.source_kind, opts) {
+            let stem = output.file_stem().and_then(|s| s.to_str()).unwrap_or("output").to_string();
+            output = output.with_file_name(format!("{stem}_HDR.aivu"));
+        }
         if let Some(dir) = &self.batch_out_dir {
             if let Some(name) = output.file_name() {
                 output = dir.join(name);

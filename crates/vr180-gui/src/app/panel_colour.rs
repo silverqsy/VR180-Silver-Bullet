@@ -106,10 +106,21 @@ impl App {
         let loaded = self.loaded_path.clone();
         let raw_auto = if is_raw { self.raw_auto_shown() } else { RawAutoShown::Off };
         let raw_camera = self.loaded_raw_camera();
+        // HDR output: whether this clip can be the file an HDR picture is
+        // written as, and whether this system writes that file.
+        let hdr_clip = self.clip_takes_hdr();
+        let hdr_file = hdr_clip && vr180_pipeline::join::immersive_available();
         let s = &mut self.settings;
         // A grade saved with the white balance there was (two sliders on the
         // picture after the LUT) has it moved into the one there is.
         s.carry_earlier_balance(is_raw.then_some(raw_camera));
+
+        // HDR output for Apple Vision Pro, ahead of the grade: it says what
+        // the grade is made for. On a Mac, for a video clip.
+        if cfg!(target_os = "macos") && kind.is_some() && !is_still {
+            draw_hdr_section(ui, s, hdr_clip, hdr_file);
+            ui.separator();
+        }
 
         if is_raw {
             let read = draw_raw_develop_section(ui, &mut s.raw, raw_camera,
@@ -457,6 +468,33 @@ pub(super) fn draw_balance_sliders(ui: &mut egui::Ui, tone: &mut vr180_pipeline:
         .on_hover_text(tr("Warmer above zero, cooler below: the white the picture is balanced for is moved along the colour temperatures, in the steps a raw converter's kelvin scale is even in (mireds). A change of the light itself, ahead of the LUT."));
     ui.add(egui::Slider::new(&mut tone.tint, -100.0..=100.0).text(tr("Tint")).fixed_decimals(0))
         .on_hover_text(tr("Toward magenta above zero, toward green below, in a raw converter's tint units. A change of the light itself, ahead of the LUT."));
+}
+
+/// Color panel ▸ HDR: the switch that renders the clip for an Apple Vision
+/// Pro's range (`vr180_pipeline::hdr_out`) and its white level. `possible`:
+/// the clip can be exported that way; `writable`: and this system writes
+/// the file it is exported as. The switch is shown either way, and says why
+/// when it cannot be used.
+pub(super) fn draw_hdr_section(ui: &mut egui::Ui, s: &mut crate::decoder::Settings, possible: bool, writable: bool) {
+    use vr180_pipeline::hdr_out::{PEAK_NITS, SDR_WHITE_NITS, WHITE_NITS_RANGE};
+    ui.label(RichText::new(tr("HDR (Apple Vision Pro)")).strong());
+    let usable = possible && writable;
+    ui.add_enabled(usable, egui::Checkbox::new(&mut s.hdr, tr(HDR_LABEL)))
+        .on_hover_text(tr(HDR_HOVER))
+        .on_disabled_hover_text(tr(if possible { HDR_NEEDS_SYSTEM } else { HDR_NOT_THIS_CLIP }));
+    if !(s.hdr && usable) {
+        return;
+    }
+    ui.add(egui::Slider::new(&mut s.hdr_white_nits, WHITE_NITS_RANGE).text(tr("White level (nits)")).fixed_decimals(0))
+        .on_hover_text(tr(HDR_WHITE_HOVER));
+    ui.horizontal(|ui| {
+        let stops = (PEAK_NITS as f32 / s.hdr_white_nits.clamp(*WHITE_NITS_RANGE.start(), *WHITE_NITS_RANGE.end())).log2();
+        ui.label(format!("{} {stops:.2} {}", tr("Room above white:"), tr("stops")));
+        if ui.button(tr("Reset white level")).clicked() {
+            s.hdr_white_nits = SDR_WHITE_NITS as f32;
+        }
+    });
+    ui.label(RichText::new(tr(HDR_NOTE)).small().color(Color32::GRAY));
 }
 
 /// The tone controls of a clip that is not raw: the six a raw clip has in

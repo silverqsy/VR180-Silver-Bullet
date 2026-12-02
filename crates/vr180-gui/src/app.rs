@@ -65,6 +65,8 @@ mod export_size_tests;
 #[cfg(test)]
 mod file_info_tests;
 #[cfg(test)]
+mod hdr_tests;
+#[cfg(test)]
 mod import_tests;
 #[cfg(test)]
 mod join_and_project_tests;

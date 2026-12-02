@@ -194,6 +194,9 @@ pub struct PlannedPart {
     encoder: crate::encode::EncoderBackend,
     /// Bits a sample of an H.265 stream; a ProRes one's profile.
     depth_or_profile: i32,
+    /// The picture is an HDR one ([`crate::hdr_out`]): a file states its
+    /// picture's coding once, so all of its parts are, or none.
+    hdr: bool,
     described: Described,
 }
 
@@ -239,6 +242,8 @@ impl PlannedPart {
 /// What keeps two planned parts out of one file.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Mismatch {
+    /// One is an HDR picture and the other is not.
+    Hdr,
     Frame((u32, u32), (u32, u32)),
     FrameRate(f32, f32),
     /// Another codec, bit depth or profile.
@@ -314,13 +319,18 @@ pub fn planned_part_where(cfg: &crate::fisheye_export::FisheyeExportConfig, sour
         fps: cfg.fps,
         encoder: cfg.encoder,
         depth_or_profile: if cfg.encoder.is_prores() { cfg.prores_profile } else { cfg.bit_depth as i32 },
+        hdr: cfg.color_stack.writes_hdr(),
         described,
     })
 }
 
 /// What keeps `b` out of a file that starts with `a` (`None`: nothing).
 pub fn mismatch(a: &PlannedPart, b: &PlannedPart) -> Option<Mismatch> {
-    if a.frame != b.frame {
+    // (First: an HDR part is written in another view and encoding than the
+    // clip's own choices, and it is the switch that has to be said.)
+    if a.hdr != b.hdr {
+        Some(Mismatch::Hdr)
+    } else if a.frame != b.frame {
         Some(Mismatch::Frame(a.frame, b.frame))
     } else if (a.fps as f64 - b.fps as f64).abs() > FPS_TOLERANCE {
         Some(Mismatch::FrameRate(a.fps, b.fps))
@@ -656,6 +666,54 @@ pub fn join_immersive(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (parts, output, sound, &mut progress, cancel);
+        Err(err("an Apple Immersive Video file is written on macOS only"))
+    }
+}
+
+/// ONE Lens Space file written again as an Apple Immersive Video file
+/// (`.aivu`): what [`join_immersive`] makes of several parts, for a clip by
+/// itself. The part is its own joined file, so nothing is put together
+/// first: its picture and its sound go over packet for packet (a sound
+/// track stays as the part has it), with one camera, the mesh of the lens
+/// the part states. Apple's validator reads the result; a file it refuses
+/// is an error and is not left behind. The part is left where it is.
+///
+/// This is how an HDR export reaches the headset: an Apple Immersive Video
+/// file's PQ signal is shown as it is written, a Lens Space movie's is not
+/// ([`crate::hdr_out`]).
+///
+/// macOS 26 or later ([`immersive_available`]); an error elsewhere.
+pub fn wrap_immersive(
+    part: &Path,
+    output: &Path,
+    mut progress: impl FnMut(ExportProgress),
+    cancel: Arc<AtomicBool>,
+) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::decode::init();
+        let started = std::time::Instant::now();
+        let frames = describe(part)?.frames;
+        if frames == 0 {
+            return Err(err(format!("{}: no video frames", name(part))));
+        }
+        let wrapped = crate::helpers::spawn_aivu_wrap(part, output, &[(part.to_path_buf(), frames)], |done, _| progress(ExportProgress {
+            frame_idx: done, total_frames: frames,
+            fps_avg: done as f32 / started.elapsed().as_secs_f32().max(1e-3),
+        }), &cancel);
+        if let Err(e) = wrapped {
+            let _ = std::fs::remove_file(output);
+            return Err(match e {
+                Error::Helper { stderr, .. } => err(stderr.trim().to_string()),
+                other => other,
+            });
+        }
+        tracing::info!("{} as Apple Immersive Video → {} in {:.1?}", name(part), output.display(), started.elapsed());
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (part, output, &mut progress, cancel);
         Err(err("an Apple Immersive Video file is written on macOS only"))
     }
 }

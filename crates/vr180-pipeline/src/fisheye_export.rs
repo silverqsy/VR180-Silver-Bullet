@@ -274,6 +274,28 @@ pub struct FisheyeExportConfig {
 }
 
 impl FisheyeExportConfig {
+    /// How the picture this export writes is coded: an HDR one
+    /// ([`crate::gpu::ColorStackPlan::writes_hdr`]) is PQ codes in P3
+    /// primaries, every other Rec.709. The encoder states it.
+    pub fn video_colour(&self) -> crate::encode::VideoColour {
+        if self.color_stack.writes_hdr() { crate::encode::VideoColour::P3Pq } else { crate::encode::VideoColour::Rec709 }
+    }
+
+    /// An HDR picture is written as a 10-bit H.265 stream through
+    /// VideoToolbox and no other way: that is the one route whose encoder
+    /// is told the picture's coding here, and 8 bits do not hold a PQ
+    /// signal. Anything else asked for with it is refused before a frame is
+    /// rendered, rather than written with the wrong description.
+    pub(crate) fn check_hdr_output(&self) -> Result<()> {
+        if !self.color_stack.writes_hdr() {
+            return Ok(());
+        }
+        if !cfg!(target_os = "macos") || self.encoder != EncoderBackend::VideoToolbox || self.bit_depth != 10 || self.spatial.is_some() {
+            return Err(Error::Ffmpeg("an HDR export is written as 10-bit H.265 on macOS".into()));
+        }
+        Ok(())
+    }
+
     /// A raw take's enhanced frames for the stretch this export covers
     /// ([`Self::raw_enhanced_dir`] and the trim).
     pub(crate) fn raw_enhanced(&self) -> Option<crate::x6_raw::EnhancedSource> {
@@ -605,10 +627,26 @@ fn open_h265_encoder(
     bit_depth: u8,
     prores_profile: i32,
 ) -> Result<H265Encoder> {
+    open_h265_encoder_as(video_tmp, sbs_w, sbs_h, fps, bitrate_kbps, backend, bit_depth, prores_profile, crate::encode::VideoColour::Rec709)
+}
+
+/// [`open_h265_encoder`] for a picture coded as `colour`
+/// ([`FisheyeExportConfig::video_colour`]).
+#[allow(clippy::too_many_arguments)]
+fn open_h265_encoder_as(
+    video_tmp: &std::path::Path,
+    sbs_w: u32, sbs_h: u32,
+    fps: f32,
+    bitrate_kbps: u32,
+    backend: EncoderBackend,
+    bit_depth: u8,
+    prores_profile: i32,
+    colour: crate::encode::VideoColour,
+) -> Result<H265Encoder> {
     let ladder = backend.h265_ladder();
     for (rung, &encoder) in ladder.iter().enumerate() {
-        match H265Encoder::create_with_bit_depth(
-            video_tmp, sbs_w, sbs_h, fps, bitrate_kbps, encoder, bit_depth, prores_profile,
+        match H265Encoder::create_with_colour(
+            video_tmp, sbs_w, sbs_h, fps, bitrate_kbps, encoder, bit_depth, prores_profile, colour,
         ) {
             Ok(opened) => {
                 // Users shouldn't need the log to know why the export is
@@ -1711,6 +1749,7 @@ pub fn export_fisheye(
         cfg.color_stack = cfg.color_stack.single_eye();
     }
     prepare_spatial(&mut cfg)?;
+    cfg.check_hdr_output()?;
     provide_clip_stats(&pipeline, &mut cfg, &cancel)?;
     // A lens frame: fix its lens before the first frame, and state it in the
     // file once the file is whole (after the audio, which rewrites it). The
@@ -2787,8 +2826,8 @@ fn open_portable_sink(
                     tracing::warn!("fisheye_export: VideoToolbox HEVC refused {sbs_w}×{sbs_h} ({e}) — libx265 on the readback path");
                     use_zero_copy_bgra = false;
                     encoder_backend = EncoderBackend::Libx265;
-                    open_h265_encoder(video_tmp, sbs_w, sbs_h, cfg.fps, cfg.bitrate_kbps,
-                        EncoderBackend::Libx265, cfg.bit_depth, cfg.prores_profile)?
+                    open_h265_encoder_as(video_tmp, sbs_w, sbs_h, cfg.fps, cfg.bitrate_kbps,
+                        EncoderBackend::Libx265, cfg.bit_depth, cfg.prores_profile, cfg.video_colour())?
                 }
             }
         }
@@ -2807,7 +2846,7 @@ fn open_portable_sink(
             let attempt = if is_prores_vt {
                 H265Encoder::create_zero_copy_vt_prores(video_tmp, sbs_w, sbs_h, cfg.fps, cfg.prores_profile)
             } else {
-                H265Encoder::create_zero_copy_vt_p010(video_tmp, sbs_w, sbs_h, cfg.fps, cfg.bitrate_kbps)
+                H265Encoder::create_zero_copy_vt_p010_as(video_tmp, sbs_w, sbs_h, cfg.fps, cfg.bitrate_kbps, cfg.video_colour())
             };
             match attempt {
                 Ok(enc) => enc,
@@ -2818,17 +2857,17 @@ fn open_portable_sink(
                     use_zero_copy_p010 = false;
                     is_prores_vt = false;
                     encoder_backend = fallback;
-                    open_h265_encoder(video_tmp, sbs_w, sbs_h, cfg.fps, cfg.bitrate_kbps,
-                        fallback, cfg.bit_depth, cfg.prores_profile)?
+                    open_h265_encoder_as(video_tmp, sbs_w, sbs_h, cfg.fps, cfg.bitrate_kbps,
+                        fallback, cfg.bit_depth, cfg.prores_profile, cfg.video_colour())?
                 }
             }
         }
         #[cfg(not(target_os = "macos"))]
         { unreachable!("zero-copy P010 encode is macOS/VideoToolbox-only") }
     } else {
-        open_h265_encoder(
+        open_h265_encoder_as(
             video_tmp, sbs_w, sbs_h, cfg.fps, cfg.bitrate_kbps,
-            cfg.encoder, cfg.bit_depth, cfg.prores_profile,
+            cfg.encoder, cfg.bit_depth, cfg.prores_profile, cfg.video_colour(),
         )?
     };
     ExportEncoder::Ffmpeg(ffmpeg_encoder)
@@ -2894,8 +2933,8 @@ fn open_zero_copy_sink(
             enc_out, sbs_w, sbs_h, cfg.fps, cfg.prores_profile,
         )?.into()
     } else if ten_bit {
-        H265Encoder::create_zero_copy_vt_p010(
-            enc_out, sbs_w, sbs_h, cfg.fps, cfg.bitrate_kbps,
+        H265Encoder::create_zero_copy_vt_p010_as(
+            enc_out, sbs_w, sbs_h, cfg.fps, cfg.bitrate_kbps, cfg.video_colour(),
         )?.into()
     } else {
         H265Encoder::create_zero_copy_vt(
@@ -3381,6 +3420,7 @@ pub fn export_eac(
         cfg.inject_youtube_vr180 = false;
     }
     prepare_spatial(&mut cfg)?;
+    cfg.check_hdr_output()?;
     provide_clip_stats(&pipeline, &mut cfg, &cancel)?;
     // A lens frame: as in `export_fisheye`, its lens is fixed before the
     // first frame and stated in the file once the file is whole; the disc
@@ -3564,9 +3604,9 @@ fn export_eac_inner(
     run_eac_frames(
         &pipeline, &cfg, "export_eac", decoder, &per_eye, (lens_l, lens_r),
         |video_tmp, sbs_w, sbs_h, _span| {
-            let encoder = open_h265_encoder(
+            let encoder = open_h265_encoder_as(
                 video_tmp, sbs_w, sbs_h, cfg.fps, cfg.bitrate_kbps,
-                cfg.encoder, cfg.bit_depth, cfg.prores_profile,
+                cfg.encoder, cfg.bit_depth, cfg.prores_profile, cfg.video_colour(),
             )?;
             Ok((encoder.into(), FrameSink::Readback))
         },
@@ -4193,8 +4233,8 @@ fn export_eac_zerocopy_vt(
                 H265Encoder::create_zero_copy_vt_prores(
                     video_tmp, sbs_w, sbs_h, cfg.fps, cfg.prores_profile)?.into()
             } else if ten_bit {
-                H265Encoder::create_zero_copy_vt_p010(
-                    video_tmp, sbs_w, sbs_h, cfg.fps, cfg.bitrate_kbps)?.into()
+                H265Encoder::create_zero_copy_vt_p010_as(
+                    video_tmp, sbs_w, sbs_h, cfg.fps, cfg.bitrate_kbps, cfg.video_colour())?.into()
             } else {
                 H265Encoder::create_zero_copy_vt(
                     video_tmp, sbs_w, sbs_h, cfg.fps, cfg.bitrate_kbps)?.into()

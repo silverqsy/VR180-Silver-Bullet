@@ -259,6 +259,47 @@ picture, the order of the eyes and the stabilization were right with the
   The side by side view was not affected, nor the DNG a raw clip's
   snapshot writes beside the picture.
 
+### Apple Vision Pro: HDR output
+
+- **A switch in the Color panel.** **HDR output** renders a clip for the
+  range of an Apple Vision Pro. The headset shows an ordinary (SDR) file's
+  white at about 64 nits and can go to 108: with the switch on, the
+  picture's highlights use that room, and everything darker stays as the
+  SDR export shows it. **White level** says where the picture's white sits
+  before the highlights are raised: at 64 the mid-tones are as bright as in
+  an SDR export, with three quarters of a stop above them; lower gives a
+  darker picture with more room for highlights (1.2 stops at 48 nits); at
+  108 there is none, and the picture is the SDR one at the headset's full
+  brightness.
+- **The export is an Apple Immersive Video file.** An HDR clip is written
+  as `<name>_Lens_HDR.aivu`: its Lens Space view through the camera's lens
+  as 10-bit H.265, the picture as a PQ signal in P3 primaries, whatever
+  view and codec the Export format window names (the window says so, and
+  offers that file's sizes). A clip by itself is written that way too.
+  That is the one kind of file in which the headset shows an HDR picture
+  as it is written. Measured on a headset with test charts: it shows the
+  PQ signal of an Apple Immersive Video file in absolute nits and cuts it
+  off at 108, whether the two eyes are side by side or an MV-HEVC stream;
+  a VR180 movie with the same signal is rolled off by the system itself,
+  which shows 108 nits of signal no brighter than SDR white, whatever
+  static HDR metadata the file states. Several HDR clips can be joined
+  into one such file; a join of HDR clips and others is refused with that
+  reason.
+- **The preview is a proof.** With the switch on the preview shows the HDR
+  picture as an ordinary screen can: the headset's brightest level at the
+  screen's white. The picture looks darker than with the switch off, and
+  its highlights stand above its white as they will in the headset. A
+  snapshot taken with the switch on saves that proof.
+- **How the highlights are made.** The clip is graded as ever; the last
+  step then takes the finished SDR picture, leaves everything under half
+  of white (in light) alone, and spreads what is above it upward until
+  white reaches the headset's peak, the three channels together, so a
+  highlight keeps its colour. What a grade presses against white is what
+  the highlights are made of: Highlights and Whites decide how much is
+  there.
+- macOS 26 or later, for a clip with two eyes and a lens: not a still, not
+  a clip that holds one eye, not a file that is already VR180.
+
 ### White balance in linear light
 
 - **Temperature and Tint act on the light, ahead of the LUT.** For every

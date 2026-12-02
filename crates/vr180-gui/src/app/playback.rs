@@ -75,11 +75,19 @@ impl App {
         self.match_apple_playback && crate::display_colour::available()
     }
 
+    /// The loaded clip can be rendered and exported as HDR
+    /// ([`crate::decoder::hdr_possible`]).
+    pub(super) fn clip_takes_hdr(&self) -> bool {
+        self.clip.as_ref().is_some_and(|c| crate::decoder::hdr_possible(c.source_kind, &self.settings, self.clip_single_eye()))
+    }
+
     /// What the loaded clip's picture is made of: a developed photograph is
     /// sRGB, everything else is a frame of a video exported as Rec.709.
+    /// (An HDR clip's preview is a soft proof of what the headset shows, not
+    /// the picture of a Rec.709 file a player would draw: taken as it is.)
     pub(super) fn preview_encoding(&self) -> crate::display_colour::PictureEncoding {
         use crate::display_colour::PictureEncoding;
-        if self.clip.as_ref().is_some_and(|c| c.source_kind.is_still()) {
+        if self.clip.as_ref().is_some_and(|c| c.source_kind.is_still()) || (self.settings.hdr && self.clip_takes_hdr()) {
             PictureEncoding::Srgb
         } else {
             PictureEncoding::Rec709Video
@@ -889,6 +897,7 @@ impl App {
     pub(super) fn worker_settings(&self) -> Settings {
         let mut s = if self.clip_single_eye() { self.settings.for_single_eye() } else { self.settings.clone() };
         s.ilog_source = self.clip.as_ref().is_some_and(|c| c.ilog());
+        s.hdr_source = self.clip_takes_hdr();
         s.raw_source = self.clip.as_ref().is_some_and(|c| c.source_kind.is_raw_video());
         s.raw_camera = s.raw_source.then(|| self.loaded_raw_camera());
         s.clip_stats = self.loaded_clip_stats();

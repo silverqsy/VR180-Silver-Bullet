@@ -322,7 +322,7 @@ fn a_joined_file_reads_enhanced_frames_in_every_part_or_in_none() {
 
 #[test]
 fn every_reason_is_said_in_both_languages() {
-    for why in [Mismatch::Frame((8192, 4096), (7680, 3840)), Mismatch::FrameRate(29.97, 59.94), Mismatch::Encoding, Mismatch::View] {
+    for why in [Mismatch::Hdr, Mismatch::Frame((8192, 4096), (7680, 3840)), Mismatch::FrameRate(29.97, 59.94), Mismatch::Encoding, Mismatch::View] {
         let en = join_mismatch_text("a.osv", "b.insv", why, false);
         let zh = join_mismatch_text("a.osv", "b.insv", why, true);
         assert!(en.contains("a.osv") && en.contains("b.insv") && zh.contains("a.osv") && zh.contains("b.insv"));

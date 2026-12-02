@@ -113,6 +113,9 @@ pub struct Device {
     /// Exposure change on log footage, in scene-linear light (8/16-bit).
     log_exposure: PerPixelPipeline,
     log_exposure_16: PerPixelPipeline,
+    /// HDR output, the last stage of a clip rendered as HDR (8/16-bit).
+    hdr_out: PerPixelPipeline,
+    hdr_out_16: PerPixelPipeline,
     gaussian_blur: GaussianBlur1dPipeline,
     sharpen_combine: SharpenCombinePipeline,
     mid_detail_combine: MidDetailCombinePipeline,
@@ -407,6 +410,15 @@ impl Device {
             &LOG_EXPOSURE_WGSL.replace("rgba8unorm, write", "rgba16unorm, write"),
             std::mem::size_of::<LogExposureUniforms>() as u64,
         );
+        let hdr_out = PerPixelPipeline::create(
+            &device, "hdr_out", HDR_OUT_WGSL,
+            std::mem::size_of::<crate::hdr_out::HdrOutUniforms>() as u64,
+        );
+        let hdr_out_16 = PerPixelPipeline::create_16bit(
+            &device, "hdr_out_16",
+            &HDR_OUT_WGSL.replace("rgba8unorm, write", "rgba16unorm, write"),
+            std::mem::size_of::<crate::hdr_out::HdrOutUniforms>() as u64,
+        );
         let gaussian_blur = GaussianBlur1dPipeline::create(&device);
         let sharpen_combine = SharpenCombinePipeline::create(&device);
         let mid_detail_combine = MidDetailCombinePipeline::create(&device);
@@ -452,6 +464,7 @@ impl Device {
             eye_scale, eye_scale_16,
             eye_match_hist, eye_match_reduce, eye_offset_apply, eye_offset_apply_16,
             log_exposure, log_exposure_16,
+            hdr_out, hdr_out_16,
             gaussian_blur, sharpen_combine, mid_detail_combine, downsample_4x,
             gaussian_blur_16, sharpen_combine_16,
             mid_detail_combine_16, downsample_4x_16,
@@ -2116,6 +2129,7 @@ const EYE_MATCH_HIST_WGSL: &str = include_str!("shaders/eye_match_hist.wgsl");
 const EYE_MATCH_REDUCE_WGSL: &str = include_str!("shaders/eye_match_reduce.wgsl");
 const EYE_OFFSET_APPLY_WGSL: &str = include_str!("shaders/eye_offset_apply.wgsl");
 const LOG_EXPOSURE_WGSL: &str = include_str!("shaders/log_exposure.wgsl");
+const HDR_OUT_WGSL: &str = include_str!("shaders/hdr_out.wgsl");
 const GAUSSIAN_BLUR_1D_WGSL: &str = include_str!("shaders/gaussian_blur_1d.wgsl");
 const SHARPEN_COMBINE_WGSL: &str = include_str!("shaders/sharpen_combine.wgsl");
 const MID_DETAIL_COMBINE_WGSL: &str = include_str!("shaders/mid_detail_combine.wgsl");
@@ -4822,6 +4836,13 @@ pub struct ColorStackPlan {
     /// ([`Device::linear_tone_constants`]), read off the frame by the entry
     /// point. `None`, or a stage that moves nothing: not run.
     pub tone: Option<crate::tone_linear::LinearTone>,
+    /// HDR output ([`crate::hdr_out`]): the picture every stage above has
+    /// rendered for a display of ordinary range, with its highlights given
+    /// the room an Apple Vision Pro has above an SDR file's white. The LAST
+    /// stage of the grade: what it writes is no longer that SDR picture
+    /// (PQ codes in P3 primaries for a file, a soft proof for a preview), so
+    /// nothing that reads Rec.709 codes may follow it. `None` = off.
+    pub hdr: Option<crate::hdr_out::HdrOut>,
     /// "BeyondVR Hack": scale each eye about its own (half-)center at the
     /// very END of the stack, padding the revealed border with black.
     /// 1.0 = off. Export-only — the preview plan never sets it.
@@ -4870,6 +4891,7 @@ impl Default for ColorStackPlan {
             auto_eye_match: None,
             log_exposure: None,
             tone: None,
+            hdr: None,
             eye_scale: 1.0,
             raw_develop: None,
             raw_reference: None,
@@ -4895,6 +4917,13 @@ impl ColorStackPlan {
             || self.auto_eye_match.is_some()
             || self.eye_scale != 1.0
             || self.raw_develop.is_some()
+            || self.hdr.is_some()
+    }
+
+    /// The plan writes an HDR file's picture (PQ codes in P3 primaries):
+    /// what the encoder then has to state of it.
+    pub fn writes_hdr(&self) -> bool {
+        self.hdr.is_some_and(|stage| stage.target == crate::hdr_out::HdrTarget::Pq)
     }
 
     /// The plan has a stage that is derived from the picture's statistics
@@ -6137,6 +6166,22 @@ impl Device {
         self.record_per_pixel(encoder, "log_exposure", pipeline, src, dst, &uni, dims);
     }
 
+    /// Record the HDR output stage into `dst` (Rgba8Unorm, or Rgba16Unorm
+    /// when `wide`).
+    fn record_hdr_out(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        src: &wgpu::Texture,
+        dst: &wgpu::Texture,
+        stage: crate::hdr_out::HdrOut,
+        wide: bool,
+    ) {
+        let pipeline = if wide { &self.hdr_out_16 } else { &self.hdr_out };
+        let uni = self.write_uniform("hdr_out_u", &stage.uniforms());
+        let dims = (dst.width(), dst.height());
+        self.record_per_pixel(encoder, "hdr_out", pipeline, src, dst, &uni, dims);
+    }
+
     // The stage recorders below write `dst` at the stack's depth: `wide`
     // picks the Rgba16Unorm build of each pipeline, the arithmetic is the same.
 
@@ -6771,8 +6816,8 @@ impl Device {
     /// the final texture, or `None` when no stage ran (the caller then uses
     /// `src`). Order:
     ///   eye-exposure offset → log exposure → tone in linear light → CDL →
-    ///   LUT3D → sharpen → white balance → mid-detail → saturation → eye
-    ///   scale.
+    ///   LUT3D → sharpen → white balance → mid-detail → saturation → HDR
+    ///   output → eye scale.
     /// `label` names the working textures. `eye_offset` = the automatic
     /// eye-exposure state and this eye's index (0 = left, 1 = right);
     /// `None` skips that stage. `raw` = a raw source's development, which
@@ -6960,6 +7005,20 @@ impl Device {
                 None => src,
             };
             self.record_color_grade(encoder, prev, &next, plan.color_grade.saturation_only(), wide);
+            intermediates.push(next);
+            current_idx = Some(intermediates.len() - 1);
+        }
+        // 5b. HDR output: the graded SDR picture, its highlights given the
+        // headset's room above white, written as PQ codes (a file) or as a
+        // soft proof (a preview). Last of the grade: black stays black, so
+        // the padding of the scale below is unaffected.
+        if let Some(stage) = plan.hdr {
+            let next = make("hdr", w, h);
+            let prev = match current_idx {
+                Some(i) => &intermediates[i],
+                None => src,
+            };
+            self.record_hdr_out(encoder, prev, &next, stage, wide);
             intermediates.push(next);
             current_idx = Some(intermediates.len() - 1);
         }

@@ -426,6 +426,18 @@ pub struct Settings {
     /// how it was exposed, so this is the clip's own value: a new clip
     /// starts at 0 whatever the last one had.
     pub ettr_stops: f32,
+    /// HDR output for Apple Vision Pro: the clip's highlights are given the
+    /// room the headset has above an SDR file's white
+    /// (`vr180_pipeline::hdr_out`, the last stage of the grade), the preview
+    /// shows a soft proof of that, and the clip is exported as an Apple
+    /// Immersive Video file, the one form in which the headset shows such a
+    /// picture as it is written. Acted on only for a clip that can be such
+    /// a file (`hdr_source`).
+    pub hdr: bool,
+    /// Nits at which the headset shows the picture's SDR white while `hdr`
+    /// is on. 64 is where it shows an SDR export's, so the mid-tones stay
+    /// as that export has them; lower gives the highlights more room.
+    pub hdr_white_nits: f32,
     /// The tone controls of a clip that is not raw: Exposure, Contrast,
     /// Highlights, Shadows, Whites and Blacks, each a change of exposure in
     /// linear light ahead of the CDL and the LUT
@@ -468,6 +480,11 @@ pub struct Settings {
     /// worker gets, from what the clip's file says; never persisted.
     #[serde(skip)]
     pub ilog_source: bool,
+    /// The clip can be written as an Apple Immersive Video file, so `hdr`
+    /// applies to it ([`hdr_possible`]). Only ever set on the copy a worker
+    /// or an export gets, from the clip's kind; never persisted.
+    #[serde(skip)]
+    pub hdr_source: bool,
     /// Raw development of a raw (Bayer) video clip: white balance and the
     /// tone controls. Ignored for every other source.
     pub raw: vr180_pipeline::raw_tone::RawSettings,
@@ -609,6 +626,8 @@ impl Default for Settings {
             auto_eye_match: false,
             auto_eye_match_mode: vr180_pipeline::gpu::EyeMatchMode::Average,
             ettr_stops: 0.0,
+            hdr: false,
+            hdr_white_nits: vr180_pipeline::hdr_out::SDR_WHITE_NITS as f32,
             tone: Default::default(),
             lut_path: String::new(),
             lut_intensity: 1.0,
@@ -617,6 +636,7 @@ impl Default for Settings {
             preview_eye_right: false,
             single_eye: false,
             ilog_source: false,
+            hdr_source: false,
             raw: Default::default(),
             raw_source: false,
             raw_camera: None,
@@ -734,6 +754,7 @@ pub fn restrict_to_dng_metadata(plan: &mut vr180_pipeline::gpu::ColorStackPlan) 
     plan.sharpen = Default::default();
     plan.auto_eye_match = None;
     plan.log_exposure = None;
+    plan.hdr = None;
     plan.tone = plan.tone.take().and_then(|stage| {
         let settings = ToneSettings { temperature: stage.settings.temperature, tint: stage.settings.tint, ..Default::default() };
         (!settings.is_identity()).then_some(LinearTone { settings, pre_stops: 0.0, ..stage })
@@ -1035,11 +1056,33 @@ impl Settings {
             sigma: self.sharpen_radius.max(0.1),
             apply_lat_weight: true, // equirect output (both EAC + OSV)
         };
+        // HDR, the last stage of the grade. This is the preview's form of
+        // it, a soft proof; an export changes it to the file's own coding
+        // (`App::build_export_cfg`).
+        if self.hdr_on() {
+            plan.hdr = Some(vr180_pipeline::hdr_out::HdrOut {
+                white_nits: self.hdr_white_nits,
+                target: vr180_pipeline::hdr_out::HdrTarget::Proof,
+            });
+        }
         if self.still_dng_mode {
             restrict_to_dng_metadata(&mut plan);
         }
         plan.clip_stats = self.clip_stats.as_ref().map(|c| c.0.clone());
         plan
+    }
+
+    /// The clip is rendered as HDR: the switch is on and the clip can be
+    /// the file an HDR picture is written as.
+    pub fn hdr_on(&self) -> bool {
+        self.hdr && self.hdr_source
+    }
+
+    /// These settings with the Lens Space view through the camera's lens:
+    /// the view an Apple Immersive Video file is written from, whatever view
+    /// the clip is looked at in.
+    pub fn as_lens_frame(&self) -> Settings {
+        Settings { fisheye_output_mode: FisheyeOutputMode::Fisheye, lens_space: LensSpaceLens::Camera, ..self.clone() }
     }
 
     /// Path to the persisted settings JSON in the per-user config dir,
@@ -1232,6 +1275,16 @@ pub(crate) fn lens_frame_possible(kind: vr180_pipeline::SourceKind, settings: &S
         vr180_pipeline::SourceKind::SbsFisheye => settings.sbs_dewarp_fisheye,
         k => k.is_fisheye() || k.is_eac(),
     }
+}
+
+/// Whether a clip of `kind` can be rendered and exported as HDR
+/// (`Settings::hdr`). An HDR picture reaches an Apple Vision Pro as it is
+/// written only in an Apple Immersive Video file, and such a file is a pair
+/// of eyes, each drawn through its lens ([`lens_frame_possible`]), written
+/// on a Mac. A still is no such file, and a clip that holds one eye
+/// (`single_eye`) has no pair.
+pub(crate) fn hdr_possible(kind: vr180_pipeline::SourceKind, settings: &Settings, single_eye: bool) -> bool {
+    cfg!(target_os = "macos") && !kind.is_still() && !single_eye && lens_frame_possible(kind, settings)
 }
 
 /// Per-eye frame aspect of the reframed view.

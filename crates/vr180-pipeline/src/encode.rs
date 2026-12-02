@@ -24,6 +24,30 @@ use ffmpeg_next as ffmpeg;
 use std::ffi::CString;
 use std::path::Path;
 
+/// How a file's picture is coded, as the encoder states it: the stream's
+/// own description (HEVC VUI) and the container's `colr` box. Video range
+/// either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VideoColour {
+    /// Rec.709 primaries, transfer and matrix: every SDR export.
+    #[default]
+    Rec709,
+    /// P3-D65 primaries, the PQ transfer (SMPTE ST 2084), the BT.709
+    /// matrix: an HDR export ([`crate::hdr_out`]), coded as Apple's own
+    /// immersive files are (`colr`: 12, 16, 1).
+    P3Pq,
+}
+
+impl VideoColour {
+    fn tags(self) -> (ffmpeg::ffi::AVColorPrimaries, ffmpeg::ffi::AVColorTransferCharacteristic, ffmpeg::ffi::AVColorSpace) {
+        use ffmpeg::ffi::{AVColorPrimaries as P, AVColorSpace as S, AVColorTransferCharacteristic as T};
+        match self {
+            Self::Rec709 => (P::AVCOL_PRI_BT709, T::AVCOL_TRC_BT709, S::AVCOL_SPC_BT709),
+            Self::P3Pq => (P::AVCOL_PRI_SMPTE432, T::AVCOL_TRC_SMPTE2084, S::AVCOL_SPC_BT709),
+        }
+    }
+}
+
 /// Which encoder backend `H265Encoder` should use.
 ///
 /// `VideoToolbox` is selectable on every target so the CLI can give a
@@ -600,6 +624,22 @@ impl H265Encoder {
         bit_depth: u8,
         prores_profile: i32,
     ) -> Result<Self> {
+        Self::create_with_colour(path, w, h, fps, bitrate_kbps, backend, bit_depth, prores_profile, VideoColour::Rec709)
+    }
+
+    /// [`Self::create_with_bit_depth`] for a picture coded as `colour`
+    /// ([`VideoColour`]): what the stream and the file state of it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_colour(
+        path: &Path,
+        w: u32, h: u32,
+        fps: f32,
+        bitrate_kbps: u32,
+        backend: EncoderBackend,
+        bit_depth: u8,
+        prores_profile: i32,
+        colour: VideoColour,
+    ) -> Result<Self> {
         crate::decode::init(); // shared one-time ffmpeg_init
 
         if backend == EncoderBackend::VideoToolbox && !cfg!(target_os = "macos") {
@@ -725,10 +765,13 @@ impl H265Encoder {
             // header come from the frame handed to the encoder
             // (`stamp_colours`). Without them a ProRes file from here stated
             // no colours at all: no `colr` box, "unspecified" in every frame.
+            // An HDR export's picture is PQ codes in P3 primaries
+            // ([`VideoColour::P3Pq`]); its Y'CbCr is BT.709's all the same.
+            let (primaries, transfer, matrix) = colour.tags();
             (*raw).color_range     = ffmpeg::ffi::AVColorRange::AVCOL_RANGE_MPEG;
-            (*raw).color_primaries = ffmpeg::ffi::AVColorPrimaries::AVCOL_PRI_BT709;
-            (*raw).color_trc       = ffmpeg::ffi::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
-            (*raw).colorspace      = ffmpeg::ffi::AVColorSpace::AVCOL_SPC_BT709;
+            (*raw).color_primaries = primaries;
+            (*raw).color_trc       = transfer;
+            (*raw).colorspace      = matrix;
             // Global header flag for mp4 / mov muxers.
             if octx.format().flags()
                 .contains(ffmpeg::format::flag::Flags::GLOBAL_HEADER)
@@ -2051,7 +2094,7 @@ impl H265Encoder {
         fps: f32,
         bitrate_kbps: u32,
     ) -> Result<Self> {
-        Self::create_zero_copy_vt_with_format(path, w, h, fps, bitrate_kbps, 8)
+        Self::create_zero_copy_vt_with_format(path, w, h, fps, bitrate_kbps, 8, VideoColour::Rec709)
     }
 
     /// P010-input zero-copy: same as `create_zero_copy_vt` but the
@@ -2066,7 +2109,20 @@ impl H265Encoder {
         fps: f32,
         bitrate_kbps: u32,
     ) -> Result<Self> {
-        Self::create_zero_copy_vt_with_format(path, w, h, fps, bitrate_kbps, 10)
+        Self::create_zero_copy_vt_with_format(path, w, h, fps, bitrate_kbps, 10, VideoColour::Rec709)
+    }
+
+    /// [`Self::create_zero_copy_vt_p010`] for a picture coded as `colour`
+    /// ([`VideoColour`]): the surfaces hold that picture's Y'CbCr, and the
+    /// stream and the file state it.
+    pub fn create_zero_copy_vt_p010_as(
+        path: &Path,
+        w: u32, h: u32,
+        fps: f32,
+        bitrate_kbps: u32,
+        colour: VideoColour,
+    ) -> Result<Self> {
+        Self::create_zero_copy_vt_with_format(path, w, h, fps, bitrate_kbps, 10, colour)
     }
 
     /// ProRes flavour of the zero-copy VT encode: `prores_videotoolbox`
@@ -2093,7 +2149,7 @@ impl H265Encoder {
         prores_profile: i32,
     ) -> Result<Self> {
         let open = |allow_software: bool| Self::create_zero_copy_vt_impl(path, w, h, fps, 0, 10,
-            EncoderBackend::ProResVideoToolbox, prores_profile, allow_software);
+            EncoderBackend::ProResVideoToolbox, prores_profile, allow_software, VideoColour::Rec709);
         match open(false) {
             Ok(encoder) => Ok(encoder),
             Err(hardware) => {
@@ -2113,9 +2169,10 @@ impl H265Encoder {
         fps: f32,
         bitrate_kbps: u32,
         bit_depth: u8,
+        colour: VideoColour,
     ) -> Result<Self> {
         Self::create_zero_copy_vt_impl(path, w, h, fps, bitrate_kbps, bit_depth,
-            EncoderBackend::VideoToolbox, 0, false)
+            EncoderBackend::VideoToolbox, 0, false, colour)
     }
 
     /// `allow_software`: let VideoToolbox use its software encoder where
@@ -2132,6 +2189,7 @@ impl H265Encoder {
         backend: EncoderBackend,
         prores_profile: i32,
         allow_software: bool,
+        colour: VideoColour,
     ) -> Result<Self> {
         crate::decode::init();
         use ffmpeg::ffi::*;
@@ -2249,10 +2307,12 @@ impl H265Encoder {
             // so the output MUST be tagged that way or players will
             // guess wrong (full-range interpretation → lifted blacks;
             // Rec.601 inverse on Rec.709 data → off saturation).
+            // (An HDR export: PQ codes in P3 primaries, the same matrix.)
+            let (primaries, transfer, matrix) = colour.tags();
             (*raw).color_range     = AVColorRange::AVCOL_RANGE_MPEG;       // video range
-            (*raw).color_primaries = AVColorPrimaries::AVCOL_PRI_BT709;
-            (*raw).color_trc       = AVColorTransferCharacteristic::AVCOL_TRC_BT709;
-            (*raw).colorspace      = AVColorSpace::AVCOL_SPC_BT709;
+            (*raw).color_primaries = primaries;
+            (*raw).color_trc       = transfer;
+            (*raw).colorspace      = matrix;
 
             // Same VT private-data tuning as the CPU-input path. The
             // string `profile` opt is HEVC-only (main/main10); ProRes takes

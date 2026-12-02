@@ -165,10 +165,13 @@ impl App {
         if self.frame_dng_job.is_some() {
             return;
         }
+        // (The DNG holds the clip's development, in the view on screen: an
+        // HDR export's own view and coding are no part of it.)
+        let settings = Settings { hdr_source: false, ..self.worker_settings() };
         let mut cfg = Self::build_export_cfg(
             &item.path, &out, item.fps, item.source_kind,
             item.fisheye_eye_w, item.fisheye_eye_h, item.width, item.height, item.sharp_eye(),
-            &self.worker_settings(), &self.export_opts, self.clip_segments(&item.path));
+            &settings, &self.export_opts, self.clip_segments(&item.path));
         // The snapshot's picture is the preview's, at the size picked without
         // enhanced frames: its DNG keeps that size (an enhanced frame, where
         // there is one, still gives it its pixels).

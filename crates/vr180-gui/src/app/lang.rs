@@ -28,6 +28,17 @@ pub(super) fn set_cur_lang(l: Lang) {
 pub(super) const MATCH_PLAYBACK_LABEL: &str = "Match QuickTime";
 pub(super) const MATCH_PLAYBACK_HOVER: &str = "Show the preview the way Apple's players (QuickTime, Safari, Apple Vision Pro) show the exported file: read with Apple's Rec.709 video curve, so the mid-tones come out a little brighter. Off, the picture is shown as sRGB, which is closer to most players on Windows. Only the preview changes: the exported file is the same either way.";
 
+/// The Colour panel's HDR switch (`vr180_pipeline::hdr_out`), and what it
+/// and its white level say about themselves.
+pub(super) const HDR_LABEL: &str = "HDR output";
+pub(super) const HDR_HOVER: &str = "Renders the clip for the range of an Apple Vision Pro. The headset shows an ordinary (SDR) file's white at about 64 nits and can go to 108: with this on, the picture's highlights use that room, and everything darker stays as the SDR export shows it. The clip is then exported as an Apple Immersive Video file (.aivu), the one kind of file in which the headset shows an HDR picture as it is written.";
+pub(super) const HDR_WHITE_HOVER: &str = "Where the headset shows the picture's white before the highlights are raised. 64: the mid-tones are as bright as in an SDR export, with three quarters of a stop above them for highlights. Lower: a darker picture with more room for highlights. 108: no room, the SDR picture at the headset's full brightness.";
+pub(super) const HDR_NOTE: &str = "The preview is a proof on this screen: the headset's brightest level sits at the screen's white, so the picture looks darker here than with HDR off, and its highlights stand above its white as they will in the headset. Exported as an Apple Immersive Video file (.aivu): the clip's Lens Space view, 10-bit H.265.";
+pub(super) const HDR_NOT_THIS_CLIP: &str = "This clip cannot be exported as HDR. An HDR picture reaches the headset in an Apple Immersive Video file, which is two eyes drawn through the camera's lens: not a one-eye clip, and not a file that is already VR180.";
+/// What the Export format window says of a clip that is exported as HDR.
+pub(super) const HDR_FORMAT_NOTE: &str = "HDR is on for this clip (Color panel): it is exported as an Apple Immersive Video file (.aivu) of its Lens Space view, as 10-bit H.265, whatever view and codec are chosen. The sizes below are that file's.";
+pub(super) const HDR_NEEDS_SYSTEM: &str = "HDR output needs macOS 26 or later: the Apple Immersive Video file is written with a system framework that older systems do not have.";
+
 /// What the Upside-down mount switch says about itself.
 pub(super) const UPSIDE_DOWN_HOVER: &str = "The camera was mounted upside down. The picture is turned upright, the two eyes change sides, and the sound is turned with them. The stereo alignment stays with its lens and the view angles act as you see them, so one set of values serves both ways the camera can be mounted. An X6 clip or raw take sets this by itself from its accelerometer.";
 
@@ -429,6 +440,17 @@ pub(super) fn tr_zh(en: &'static str) -> &'static str {
         "Use built-in Osmo 360 D-LogM→709" => "使用内置 Osmo 360 D-LogM→709",
         "Use built-in GoPro GP-Log→709" => "使用内置 GoPro GP-Log→709",
         "Use built-in Insta360 X6 I-Log→709" => "使用内置 Insta360 X6 I-Log→709",
+        "HDR (Apple Vision Pro)" => "HDR（Apple Vision Pro）",
+        HDR_LABEL => "HDR 输出",
+        HDR_HOVER => "按 Apple Vision Pro 的亮度范围渲染素材。头显把普通（SDR）文件的白显示在约 64 尼特，最高能到 108 尼特：打开后，画面的高光会用上这段余量，更暗的部分保持和 SDR 导出一致。素材随后导出为 Apple Immersive Video 文件（.aivu），只有这种文件里的 HDR 画面会被头显按原样显示。",
+        HDR_WHITE_HOVER => "提亮高光之前，头显把画面的白显示在多亮。64：中间调和 SDR 导出一样亮，高光在其上有四分之三档的余量。更低：画面整体更暗，高光余量更大。108：没有余量，等于把 SDR 画面按头显的最高亮度显示。",
+        HDR_NOTE => "预览是这块屏幕上的打样：头显的最高亮度对应屏幕的白，所以这里看起来比关闭 HDR 时暗，高光与白之间的关系和头显里一致。导出为 Apple Immersive Video 文件（.aivu）：素材的镜头空间视图，10 位 H.265。",
+        HDR_NOT_THIS_CLIP => "这个素材无法导出为 HDR。HDR 画面要放在 Apple Immersive Video 文件里才能到达头显，这种文件需要通过相机镜头成像的两只眼：单眼素材和本身已经是 VR180 的文件不行。",
+        HDR_FORMAT_NOTE => "当前素材开启了 HDR（调色面板）：它会导出为 Apple Immersive Video 文件（.aivu），内容是镜头空间视图，10 位 H.265，不受所选视图和编码的影响。下面的尺寸就是这个文件的尺寸。",
+        HDR_NEEDS_SYSTEM => "HDR 输出需要 macOS 26 或更高版本：写 Apple Immersive Video 文件用到的系统框架在更早的系统上没有。",
+        "White level (nits)" => "白点亮度（尼特）",
+        "Room above white:" => "白以上的余量：",
+        "Reset white level" => "重置白点亮度",
         "ETTR recovery (I-Log)" => "ETTR 还原（I-Log）",
         "Shot over by" => "拍摄时多曝",
         "stops" => "档",
