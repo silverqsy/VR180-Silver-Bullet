@@ -7210,11 +7210,21 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       that gain together; times the white level (`SDR_WHITE_NITS` 64 by
       default, `WHITE_NITS_RANGE` 40 to 108) it is nits. `HdrTarget::Pq`
       writes them as a file holds them (to P3-D65, the PQ curve);
-      `HdrTarget::Proof` as an ordinary screen can show them (over the
-      peak, back on the 2.2 curve). Under the knee the picture is the SDR
-      export as the headset shows it, exactly; white becomes the peak; a
-      highlight keeps its colour; at a white level of 108 the stage
-      writes the SDR picture. It is NOT a rendering of the scene's light:
+      `HdrTarget::Proof` as an ordinary screen can show them: over the
+      peak, as the sRGB code of that share of light (`srgb_encode`). The
+      preview's window is shown as sRGB (macOS takes an 8-bit Metal layer
+      as that and matches it to the screen), so every level comes out at
+      the share of the screen's light it has of the peak. Under the knee
+      the picture is the SDR export as the headset shows it, exactly;
+      white becomes the peak; a highlight keeps its colour; at a white
+      level of 108 nothing is spread and the picture is the SDR picture's
+      light with its white at the peak. No channel passes the peak in
+      either set of primaries (the matrix to P3 has no negative term and
+      its rows sum to 1), so the headset cuts nothing the file holds: a
+      flat highlight is one the grade pressed flat, and the proof shows
+      it at the screen's white. The colours are Rec.709's in both: the
+      file's P3 is the container, nothing more saturated than Rec.709
+      reaches this stage. It is NOT a rendering of the scene's light:
       the highlights are what the grade presses against white, spread
       out again. (Nothing above code 1 survives any stage of the stack,
       which works in `Rgba16Unorm`; a rendering from a raw clip's own
@@ -7284,14 +7294,29 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       item's commit, the app closed: exports 150 lines, previews 191 on
       the debug build and 59 on the release build, each the stored one.
       Tests: braw 6, core 63, fisheye 93, gui 102, pipeline 344.
-    - **Not done.** Not seen in the window (the switch, the slider, the
-      proof live). No HDR export of real footage has been looked at on a
-      headset: what was looked at there are the charts. The proof is on
-      the 2.2 curve the headset's SDR was measured at, on a screen that
-      is taken as one; it is not colour-managed to the screen. Blackmagic
-      RAW, QooCam and generic side-by-side clips take the same stage and
-      encoder path and were not run. The rate of a 13120 × 6560 export
-      is that of the SDR one (1.5 frames a second from enhanced frames).
+    - **After the first build (2026-12-02).** An HDR export of footage
+      was looked at on a headset (the raw clip at 13120 × 6560): the
+      way the highlights run up to the peak was judged good. Clips were
+      exported as HDR from the window. The proof's coding was corrected
+      the same day: it had been a bare 2.2 power (the curve the
+      headset's SDR was measured at, on a screen taken as one), and the
+      window, which is shown as sRGB, gave such codes off too light in
+      the shadows: a third of a stop at 2 nits, nearly a stop at 0.4;
+      at half signal and above within 3 %. It is the sRGB code now
+      (`the_proof_shows_every_level_at_its_share_of_the_peak`), and the
+      GPU stage is that arithmetic for every code as before.
+    - **Not done.** The proof's brightness is relative: the screen's
+      white stands for 108 nits whatever the screen is set to. How the
+      headset shows an SDR file's SHADOWS is not measured: the 2.2 curve
+      was read at half signal only, so under a few nits "the SDR export
+      as the headset shows it" is taken on trust. Nothing marks a
+      clipped highlight (the proof shows it flat, at the screen's
+      white). No colour outside Rec.709 is made: a wider rendering of a
+      raw clip, and a preview window that could show P3, are not built.
+      Blackmagic RAW, QooCam and generic side-by-side clips take the
+      same stage and encoder path and were not run. The rate of a
+      13120 × 6560 export is that of the SDR one (1.5 frames a second
+      from enhanced frames).
     - **WINDOWS.** The stage, the settings and the tests are shared code
       (one new shader); the switch is not offered there
       (`hdr_possible` is false off macOS), `wrap_immersive` returns an

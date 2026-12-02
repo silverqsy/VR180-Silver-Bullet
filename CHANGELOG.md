@@ -287,9 +287,15 @@ picture, the order of the eyes and the stabilization were right with the
   reason.
 - **The preview is a proof.** With the switch on the preview shows the HDR
   picture as an ordinary screen can: the headset's brightest level at the
-  screen's white. The picture looks darker than with the switch off, and
-  its highlights stand above its white as they will in the headset. A
-  snapshot taken with the switch on saves that proof.
+  screen's white, and every level below it at the share of the screen's
+  light it has of that peak in the headset, the shadows included (the
+  preview's window is shown as sRGB by macOS, and the proof is coded for
+  that). The picture looks darker than with the switch off, and its
+  highlights stand above its white as they will in the headset. What is
+  at the screen's white in the proof is at the headset's peak, and
+  nothing in the file is above it: a highlight that is flat there is one
+  the grade itself pressed flat. A snapshot taken with the switch on
+  saves that proof.
 - **How the highlights are made.** The clip is graded as ever; the last
   step then takes the finished SDR picture, leaves everything under half
   of white (in light) alone, and spreads what is above it upward until

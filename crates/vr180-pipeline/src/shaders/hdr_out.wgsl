@@ -11,8 +11,9 @@
 //     nits  = x * E(m) / m * white             Rec.709 primaries
 //
 // and then one of two encodings: the PQ curve on the light in the output's
-// primaries (what an HDR file holds), or the nits over the peak back on the
-// SDR curve (what a preview on an ordinary screen shows).
+// primaries (what an HDR file holds), or the nits over the peak as an sRGB
+// code (what the preview shows: its window is shown as sRGB, so every level
+// takes that share of the screen's light).
 //
 // The 16-bit variant is produced at pipeline-creation time by the usual
 // `rgba8unorm, write` → `rgba16unorm, write` replacement.
@@ -47,6 +48,14 @@ fn pq(nits: vec3<f32>) -> vec3<f32> {
     return pow((vec3<f32>(c1) + c2 * y) / (vec3<f32>(1.0) + c3 * y), vec3<f32>(m2));
 }
 
+// IEC 61966-2-1 (sRGB), light (1 = the screen's white) to the code.
+fn srgb(light: vec3<f32>) -> vec3<f32> {
+    let l = clamp(light, vec3<f32>(0.0), vec3<f32>(1.0));
+    let low = 12.92 * l;
+    let high = 1.055 * pow(l, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    return select(high, low, l <= vec3<f32>(0.0031308));
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = textureDimensions(out_tex);
@@ -60,7 +69,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let nits = x * (spread / max(m, 1e-6) * u.white);
     let lit = vec3<f32>(dot(u.to_out_r.xyz, nits), dot(u.to_out_g.xyz, nits), dot(u.to_out_b.xyz, nits));
     let held = pq(lit);
-    let shown = pow(clamp(nits / u.peak, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / u.gamma));
+    let shown = srgb(nits / u.peak);
     let rgb = select(held, shown, vec3<bool>(u.proof > 0.5));
     textureStore(out_tex, vec2<i32>(gid.xy), vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), px.a));
 }

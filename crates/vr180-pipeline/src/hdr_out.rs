@@ -37,8 +37,14 @@
 //!    PQ curve (SMPTE ST 2084). The Y'CbCr that follows is BT.709's, as in
 //!    Apple's own immersive files (`colr`: primaries 12, transfer 16, matrix
 //!    1). [`HdrTarget::Proof`], what the preview shows: the nits over the
-//!    peak, back on the 2.2 curve. The peak sits at the screen's white, and
-//!    the picture's levels stand to each other as they do in the headset.
+//!    peak, in the coding of the window the preview is drawn in. That
+//!    window is shown as sRGB (macOS takes an 8-bit Metal layer as that and
+//!    matches it to the screen), so the code is the sRGB one of that share
+//!    of light: the peak sits at the screen's white, and every level takes
+//!    the share of the screen's light it has of the peak in the headset,
+//!    the shadows included. (A bare 2.2 power in its place, which the first
+//!    build had, comes out of such a window too light in the shadows: by a
+//!    third of a stop at 2 nits and nearly a stop at 0.4.)
 //!
 //! The white level is the one control: 64 keeps the mid-tones where the SDR
 //! export has them; lower trades overall brightness for room above white
@@ -63,7 +69,8 @@ pub enum HdrTarget {
     /// The HDR picture as a file holds it: P3-D65 primaries, PQ codes.
     Pq,
     /// The HDR picture as an ordinary screen can show it: the display's
-    /// peak at the screen's white, Rec.709 primaries on the 2.2 curve.
+    /// peak at the screen's white, Rec.709 primaries, sRGB codes (the
+    /// coding of the window the preview is drawn in).
     Proof,
 }
 
@@ -97,6 +104,18 @@ pub fn pq_decode(signal: f64) -> f64 {
     const C3: f64 = 2392.0 / 4096.0 * 32.0;
     let p = signal.clamp(0.0, 1.0).powf(1.0 / M2);
     10000.0 * ((p - C1).max(0.0) / (C2 - C3 * p)).powf(1.0 / M1)
+}
+
+/// IEC 61966-2-1 (sRGB): light, 1 = the screen's white, to the code.
+pub fn srgb_encode(light: f64) -> f64 {
+    let l = light.clamp(0.0, 1.0);
+    if l <= 0.0031308 { 12.92 * l } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 }
+}
+
+/// IEC 61966-2-1 (sRGB): the code to light, 1 = the screen's white.
+pub fn srgb_decode(code: f64) -> f64 {
+    let v = code.clamp(0.0, 1.0);
+    if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
 }
 
 type Matrix = [[f64; 3]; 3];
@@ -169,7 +188,7 @@ impl HdrOut {
                 let m = rec709_to_p3();
                 std::array::from_fn(|i| pq_encode((0..3).map(|k| m[i][k] * nits[k]).sum::<f64>()))
             }
-            HdrTarget::Proof => nits.map(|n| (n / PEAK_NITS).clamp(0.0, 1.0).powf(1.0 / SDR_GAMMA)),
+            HdrTarget::Proof => nits.map(|n| srgb_encode(n / PEAK_NITS)),
         }
     }
 
@@ -281,31 +300,57 @@ mod tests {
         assert!((lit[1] / lit[0] - 0.8f64.powf(2.2)).abs() < 1e-12 && (lit[2] / lit[0] - 0.4f64.powf(2.2)).abs() < 1e-12);
     }
 
-    /// With the white level at the peak there is no room: the stage writes
-    /// the SDR picture, and its proof is that picture code for code.
+    /// With the white level at the peak there is no room: nothing is spread,
+    /// and the picture is the SDR picture's light with its white at the peak.
     #[test]
     fn at_the_peak_the_picture_is_the_sdr_picture() {
         let stage = HdrOut { white_nits: 108.0, target: HdrTarget::Proof };
         for rgb in [[0.0, 0.0, 0.0], [0.3, 0.6, 0.9], [1.0, 1.0, 1.0], [0.95, 0.2, 0.7]] {
-            let out = stage.apply(rgb);
+            let (nits, out) = (stage.nits(rgb), stage.apply(rgb));
             for c in 0..3 {
-                assert!((out[c] - rgb[c]).abs() < 1e-12, "{rgb:?} came out {out:?}");
+                assert!((nits[c] - 108.0 * rgb[c].powf(2.2)).abs() < 1e-9, "{rgb:?} is {nits:?} nits");
+                assert!((srgb_decode(out[c]) - rgb[c].powf(2.2)).abs() < 1e-12, "{rgb:?} came out {out:?}");
             }
         }
     }
 
-    /// The proof at the measured white: everything under the knee is the SDR
-    /// picture's code times one factor (64 / 108 on the 2.2 curve: 0.79), and
-    /// white is the screen's white.
     #[test]
-    fn the_proof_puts_the_peak_at_the_screens_white() {
-        let stage = HdrOut { white_nits: 64.0, target: HdrTarget::Proof };
-        let factor = (64.0f64 / 108.0).powf(1.0 / 2.2);
-        assert!((factor - 0.788).abs() < 1e-3);
-        for v in [0.1, 0.4, 0.7] {
-            assert!((stage.apply([v; 3])[0] - factor * v).abs() < 1e-12);
+    fn the_srgb_coding_is_the_standards() {
+        for (light, code) in [(0.0, 0.0), (0.0031308, 0.04045), (0.001, 0.01292), (0.18, 0.46135), (0.5, 0.73536), (1.0, 1.0)] {
+            assert!((srgb_encode(light) - code).abs() < 2e-5, "{light}: {}", srgb_encode(light));
         }
-        assert!((stage.apply([1.0; 3])[0] - 1.0).abs() < 1e-12);
+        for i in 0..=1000 {
+            let light = i as f64 / 1000.0;
+            assert!((srgb_decode(srgb_encode(light)) - light).abs() < 1e-12, "{light}");
+        }
+    }
+
+    /// The proof is coded for a window that is shown as sRGB: what such a
+    /// window gives off for a pixel, as a share of its white, is the pixel's
+    /// nits over the peak, for the shadows as for the highlights and for a
+    /// colour as for a grey. White is the screen's white.
+    #[test]
+    fn the_proof_shows_every_level_at_its_share_of_the_peak() {
+        for white in [48.0f32, 64.0, 90.0] {
+            let stage = HdrOut { white_nits: white, target: HdrTarget::Proof };
+            for rgb in [[0.02, 0.02, 0.02], [0.1, 0.1, 0.1], [0.2, 0.2, 0.2], [0.4, 0.4, 0.4], [0.7, 0.7, 0.7], [0.9, 0.9, 0.9],
+                        [0.05, 0.3, 0.12], [1.0, 0.8, 0.4]] {
+                let (nits, out) = (stage.nits(rgb), stage.apply(rgb));
+                for c in 0..3 {
+                    assert!((srgb_decode(out[c]) - nits[c] / PEAK_NITS).abs() < 1e-12, "white {white}, {rgb:?}");
+                }
+            }
+            assert!((stage.apply([1.0; 3])[0] - 1.0).abs() < 1e-12);
+            assert_eq!(stage.apply([0.0; 3]), [0.0; 3]);
+        }
+        // What a bare 2.2 power in its place would show in such a window, at the measured white:
+        // the level of 0.4 nits (SDR code 0.1) nearly a stop too light, half signal as it should be.
+        let stage = HdrOut { white_nits: 64.0, target: HdrTarget::Proof };
+        let too_light = |v: f64| {
+            let share = stage.nits([v; 3])[0] / PEAK_NITS;
+            (srgb_decode(share.powf(1.0 / 2.2)) / share).log2()
+        };
+        assert!((too_light(0.1) - 0.91).abs() < 0.02 && (too_light(0.2) - 0.32).abs() < 0.02 && too_light(0.5).abs() < 0.01);
     }
 
     /// What the file holds for a grey: the same code in the three channels
