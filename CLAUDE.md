@@ -7123,7 +7123,11 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       corrected. Test: `a_clip_has_one_white_balance_and_an_earlier_
       grade_is_carried_into_it`; `warmer_temperature_lowers_the_red_
       neutral` now through the tone stage. Tests braw 6, core 63, fisheye
-      93, gui 96, pipeline 334.
+      93, gui 96, pipeline 334. A still of the X6 written as a linear
+      DNG: neutral (0.5508, 1, 0.4121) as shot, (0.5085, 1, 0.4638) at
+      +40. Every stored list on the last commit of the item, with the
+      app closed: exports 150 lines, previews 191 on the debug build and
+      59 on the release build, each the stored one.
     - **Checked.** Tests: `the_white_balance_moves_the_white_and_keeps_
       a_greys_luminance` (the identity at zero, a grey's luminance, the
       direction, more for more, the white balanced for comes out
