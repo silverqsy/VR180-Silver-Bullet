@@ -81,6 +81,14 @@ impl App {
         self.clip.as_ref().is_some_and(|c| crate::decoder::hdr_possible(c.source_kind, &self.settings, self.clip_single_eye()))
     }
 
+    /// The loaded clip's preview is the proof of an HDR picture, and the
+    /// window it is drawn in can be shown as Display P3: it is tagged so
+    /// for as long as that proof is on screen, and the proof is coded for
+    /// it ([`Settings::hdr_window_p3`]).
+    pub(super) fn proof_in_p3(&self) -> bool {
+        self.settings.hdr && self.clip_takes_hdr() && crate::display_colour::available()
+    }
+
     /// What the loaded clip's picture is made of: a developed photograph is
     /// sRGB, everything else is a frame of a video exported as Rec.709.
     /// (An HDR clip's preview is a soft proof of what the headset shows, not
@@ -898,6 +906,7 @@ impl App {
         let mut s = if self.clip_single_eye() { self.settings.for_single_eye() } else { self.settings.clone() };
         s.ilog_source = self.clip.as_ref().is_some_and(|c| c.ilog());
         s.hdr_source = self.clip_takes_hdr();
+        s.hdr_window_p3 = self.proof_in_p3();
         s.raw_source = self.clip.as_ref().is_some_and(|c| c.source_kind.is_raw_video());
         s.raw_camera = s.raw_source.then(|| self.loaded_raw_camera());
         s.clip_stats = self.loaded_clip_stats();
@@ -946,6 +955,7 @@ impl App {
             let stage = vr180_pipeline::raw_tone::RawDevelop {
                 camera: self.loaded_raw_camera(), settings: self.settings.raw,
                 measure: vr180_pipeline::raw_tone::Measure::Wait,
+                output: Default::default(),
             };
             if let Some(auto) = stats.0.auto_exposure(&stage) {
                 let t = self.current_display.as_ref().map_or(0.0, |d| d.timestamp_s as f64);

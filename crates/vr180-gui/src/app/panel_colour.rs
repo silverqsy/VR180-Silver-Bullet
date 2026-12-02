@@ -495,6 +495,7 @@ pub(super) fn draw_hdr_section(ui: &mut egui::Ui, s: &mut crate::decoder::Settin
         }
     });
     ui.label(RichText::new(tr(HDR_NOTE)).small().color(Color32::GRAY));
+    ui.label(RichText::new(tr(HDR_COLOUR_NOTE)).small().color(Color32::GRAY));
 }
 
 /// The tone controls of a clip that is not raw: the six a raw clip has in

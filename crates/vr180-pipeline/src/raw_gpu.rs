@@ -1638,7 +1638,7 @@ mod tests {
             RawSettings { contrast: 70.0, ..Default::default() },
             RawSettings { contrast: -50.0, whites: 40.0, ..Default::default() },
         ] {
-            let stage = RawDevelop { camera: RawCamera::X6, settings, measure: Measure::Wait };
+            let stage = RawDevelop { camera: RawCamera::X6, settings, measure: Measure::Wait, output: Default::default() };
             // The keys the GPU reads off the picture are the CPU's own of the same cells.
             let keys = dev.raw_tone_keys(&[&src], &stage);
             let g = stage.geometry();
@@ -1704,7 +1704,7 @@ mod tests {
             RawSettings { shadows: -40.0, highlights: 60.0, ..Default::default() },
             RawSettings { shadows: 70.0, blacks: 60.0, whites: -40.0, ..Default::default() },
         ] {
-            let stage = RawDevelop { camera: RawCamera::X6, settings, measure: Measure::Wait };
+            let stage = RawDevelop { camera: RawCamera::X6, settings, measure: Measure::Wait, output: Default::default() };
             let mut k = dev.raw_develop_constants(&[&src], None, &stage, 1.0, None, None);
             let local = k.local.as_mut().expect("local stage");
             // A long side like a real frame's: the grid's cells are a fraction of it.
@@ -1759,7 +1759,7 @@ mod tests {
         // Two 252 px eyes: 63 cells of 4 px along each. Left: a flat grey
         // with one bright cell and twelve dark ones; right: flat.
         let (w, h) = (252u32, 252u32);
-        let stage = RawDevelop { camera: RawCamera::X6, settings: RawSettings::default(), measure: Measure::Wait };
+        let stage = RawDevelop { camera: RawCamera::X6, settings: RawSettings::default(), measure: Measure::Wait, output: Default::default() };
         let n = RawCamera::X6.as_shot_neutral.map(|v| v as f32);
         let eye = |level_at: &dyn Fn(u32, u32) -> f32| -> wgpu::Texture {
             let px: Vec<u16> = (0..w * h).flat_map(|i| {
@@ -1847,7 +1847,7 @@ mod tests {
         let scene = |x: u32, _y: u32| 0.004 * 2f32.powf(x as f32 / 252.0 * 7.0);
         let (ref_l, ref_r) = (eye(252, 252, &scene), eye(252, 252, &scene));
         let settings = RawSettings { shadows: 60.0, highlights: -40.0, ..Default::default() };
-        let stage = RawDevelop { camera: RawCamera::X6, settings, measure: Measure::Wait };
+        let stage = RawDevelop { camera: RawCamera::X6, settings, measure: Measure::Wait, output: Default::default() };
         let reference = RawReference { eyes: vec![ref_l.clone(), ref_r.clone()], long_side: 1234 };
         let of_view = dev.raw_develop_constants(&[&view, &view], None, &stage, 1.0, None, None);
         let of_reference = dev.raw_develop_constants(&[&ref_l, &ref_r], None, &stage, 1.0, None, None);

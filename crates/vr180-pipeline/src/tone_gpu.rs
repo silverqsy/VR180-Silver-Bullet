@@ -189,7 +189,7 @@ fn cdl_channel(x: f32, p: &CdlParams) -> f32 {
 /// A grey through a 3D LUT at `intensity`, as `shaders/lut3d.wgsl` takes
 /// it (the cube's eight lattice values around it); the mean of the three
 /// channels that come out.
-fn lut_grey(lut: &vr180_core::color::Cube3DLut, intensity: f32, v: f32) -> f32 {
+pub(crate) fn lut_grey(lut: &vr180_core::color::Cube3DLut, intensity: f32, v: f32) -> f32 {
     let n = lut.size as usize;
     if n < 2 {
         return v;

@@ -296,6 +296,25 @@ picture, the order of the eyes and the stabilization were right with the
   nothing in the file is above it: a highlight that is flat there is one
   the grade itself pressed flat. A snapshot taken with the switch on
   saves that proof.
+- **Colours beyond Rec.709.** The file is written in P3, and a clip whose
+  source holds more colour than Rec.709 keeps it. A raw clip is developed
+  into P3: the same development up to its last matrix, so every colour
+  Rec.709 holds is the same light as in the SDR export, and what Rec.709
+  would have cut off is kept as far as P3 reaches. An Insta360 I-Log clip
+  is rendered by what Insta360 publishes for I-Log (its "I-Log White
+  Paper": the log curve, and BT.2020 primaries): the codes become the
+  scene's light, the light goes from BT.2020 to P3, and it is rendered with
+  the neutral curve of the clip's own LUT, the largest and the smallest
+  channel of a colour through that curve and the middle one between them,
+  as a raw development applies its tone curves. A grey comes out exactly
+  as the LUT renders it, so the picture keeps the LUT's tones; its colours
+  are the scene's as the camera's primaries state them, and not the LUT's
+  own treatment of colour (Insta360's LUT keeps a bright blue sky a little
+  deeper and more violet). Every other clip keeps the colours of its
+  Rec.709 picture. The preview's window is shown as Display P3 while the
+  proof is on screen, so the proof shows those colours on a P3 screen;
+  the app's own coloured controls are a little more saturated meanwhile.
+  A snapshot of the proof carries the Display P3 profile.
 - **How the highlights are made.** The clip is graded as ever; the last
   step then takes the finished SDR picture, leaves everything under half
   of white (in light) alone, and spreads what is above it upward until

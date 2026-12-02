@@ -41,7 +41,8 @@
 //! ([`crate::clip_stats`]); "the frame" below is then the clip taken as one
 //! picture. A still is its own one picture and is measured by itself.
 //!
-//! Then: ProPhoto → Rec.709 primaries, clipped to 0..1, sRGB encoding.
+//! Then: ProPhoto → Rec.709 primaries (or P3: [`RawDevelop::output`]),
+//! clipped to 0..1, sRGB encoding.
 //!
 //! **Shadows and Highlights** are a gain between the default black and the
 //! white point (measured with exposure series: the gain is on the signal
@@ -75,7 +76,7 @@
 //!   taken whole and a larger gain `G` becomes `r − r²/(4G)`, so nothing is
 //!   pushed through white ([`limit_gain`]).
 
-use crate::raw_color::{apply, prophoto_luma, prophoto_to_rec709, xy_from_temperature, RawCamera, Xy, M3};
+use crate::raw_color::{apply, prophoto_luma, prophoto_to, xy_from_temperature, Primaries, RawCamera, Xy, M3};
 pub use crate::raw_local::local_curves;
 
 /// The raw development settings of a clip: the white balance and the tone
@@ -364,6 +365,11 @@ pub struct RawDevelop {
     pub camera: RawCamera,
     pub settings: RawSettings,
     pub measure: Measure,
+    /// The primaries the picture is developed into: Rec.709, or P3 for a
+    /// clip rendered as HDR, where the colours Rec.709 would cut off are
+    /// kept as far as P3 reaches. Everything up to that last matrix is the
+    /// same development.
+    pub output: Primaries,
 }
 
 impl RawDevelop {
@@ -398,7 +404,7 @@ impl RawDevelop {
         DevelopGeometry {
             neutral: self.camera.camera_white(white).map(|v| v as f32),
             camera_to_work: to_f32(&self.camera.camera_to_prophoto(white)),
-            work_to_out: to_f32(&prophoto_to_rec709()),
+            work_to_out: to_f32(&prophoto_to(self.output)),
         }
     }
 
@@ -1036,7 +1042,7 @@ mod tests {
     use super::*;
 
     fn x6(settings: RawSettings) -> RawDevelop {
-        RawDevelop { camera: RawCamera::X6, settings, measure: Measure::Wait }
+        RawDevelop { camera: RawCamera::X6, settings, measure: Measure::Wait, output: Default::default() }
     }
 
     #[test]

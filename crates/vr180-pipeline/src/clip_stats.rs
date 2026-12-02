@@ -1012,7 +1012,7 @@ mod tests {
     }
 
     fn stage() -> RawDevelop {
-        RawDevelop { camera: RawCamera::X6, settings: RawSettings::default(), measure: Measure::Wait }
+        RawDevelop { camera: RawCamera::X6, settings: RawSettings::default(), measure: Measure::Wait, output: Default::default() }
     }
 
     #[test]

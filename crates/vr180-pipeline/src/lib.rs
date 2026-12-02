@@ -38,6 +38,7 @@ pub mod frame_timeline;
 pub mod stereo_align;
 pub mod gpu;
 pub mod hdr_out;
+pub mod log_display;
 pub mod helpers;
 pub mod imu;
 pub mod insv_imu;

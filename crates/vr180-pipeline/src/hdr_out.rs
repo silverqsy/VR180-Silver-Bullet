@@ -24,7 +24,10 @@
 //! The stage, for one pixel:
 //!
 //! 1. The codes become light as the headset would show the SDR file:
-//!    `x = v ^ 2.2`, 1 = SDR white.
+//!    `x = v ^ 2.2`, 1 = SDR white. The picture is in Rec.709 primaries,
+//!    or in P3 where the clip's source holds colours beyond Rec.709 and
+//!    its rendering keeps them ([`HdrOut::source`]: a raw clip's
+//!    development, a log clip rendered by its camera's own primaries).
 //! 2. Light above the knee is spread upward: with `m` the largest of the
 //!    three channels, `E(m) = m + (P − 1) · ((m − k) / (1 − k))²` above
 //!    `k`, and `m` itself below it. `P` = peak / white (1.69 at 64 nits): SDR
@@ -32,14 +35,19 @@
 //!    so the picture's shadows and mid-tones are exactly the SDR export's.
 //!    All three channels take the gain `E(m) / m`: the colour of a highlight
 //!    is kept, and no channel passes the peak.
-//! 3. Times the white level: absolute nits, Rec.709 primaries.
-//! 4. [`HdrTarget::Pq`], what the file holds: to P3-D65 primaries, then the
+//! 3. Times the white level: absolute nits, in the picture's primaries.
+//! 4. [`HdrTarget::Pq`], what the file holds: to P3-D65 primaries (nothing
+//!    to do for a picture that is in them), then the
 //!    PQ curve (SMPTE ST 2084). The Y'CbCr that follows is BT.709's, as in
 //!    Apple's own immersive files (`colr`: primaries 12, transfer 16, matrix
 //!    1). [`HdrTarget::Proof`], what the preview shows: the nits over the
 //!    peak, in the coding of the window the preview is drawn in. That
 //!    window is shown as sRGB (macOS takes an 8-bit Metal layer as that and
-//!    matches it to the screen), so the code is the sRGB one of that share
+//!    matches it to the screen), or as Display P3 where the app has tagged
+//!    it so for the proof ([`HdrOut::window`]): the light goes to the
+//!    window's primaries (a colour beyond them is cut off there, which is
+//!    why a P3 picture is proofed in a P3 window), and the code is the
+//!    sRGB one of that share
 //!    of light: the peak sits at the screen's white, and every level takes
 //!    the share of the screen's light it has of the peak in the headset,
 //!    the shadows included. (A bare 2.2 power in its place, which the first
@@ -69,8 +77,8 @@ pub enum HdrTarget {
     /// The HDR picture as a file holds it: P3-D65 primaries, PQ codes.
     Pq,
     /// The HDR picture as an ordinary screen can show it: the display's
-    /// peak at the screen's white, Rec.709 primaries, sRGB codes (the
-    /// coding of the window the preview is drawn in).
+    /// peak at the screen's white, in the primaries of the window the
+    /// preview is drawn in ([`HdrOut::window`]), sRGB codes.
     Proof,
 }
 
@@ -82,6 +90,12 @@ pub struct HdrOut {
     /// [`WHITE_NITS_RANGE`] by [`HdrOut::white`].
     pub white_nits: f32,
     pub target: HdrTarget,
+    /// The primaries of the picture the stage is given.
+    pub source: Primaries,
+    /// The primaries of the window a proof is coded for: Rec.709 for one
+    /// that is shown as sRGB, P3 for one tagged Display P3. A file's
+    /// picture ([`HdrTarget::Pq`]) does not depend on it.
+    pub window: Primaries,
 }
 
 /// SMPTE ST 2084: nits to signal, 0 to 1.
@@ -117,6 +131,8 @@ pub fn srgb_decode(code: f64) -> f64 {
     let v = code.clamp(0.0, 1.0);
     if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
 }
+
+use crate::raw_color::Primaries;
 
 type Matrix = [[f64; 3]; 3];
 
@@ -156,6 +172,30 @@ pub fn rec709_to_p3() -> [[f64; 3]; 3] {
 }
 
 impl HdrOut {
+    /// The stage for a picture in Rec.709 primaries, its proof for a window
+    /// that is shown as sRGB.
+    pub const fn of(white_nits: f32, target: HdrTarget) -> Self {
+        Self { white_nits, target, source: Primaries::Rec709, window: Primaries::Rec709 }
+    }
+
+    /// The primaries of what the stage writes.
+    pub fn written_in(&self) -> Primaries {
+        match self.target {
+            HdrTarget::Pq => Primaries::P3,
+            HdrTarget::Proof => self.window,
+        }
+    }
+
+    /// The picture's light → the light of what the stage writes. (Between
+    /// Rec.709 and P3 the stage's own matrix, which is the published one;
+    /// from a set of primaries to itself the identity, exactly.)
+    pub fn to_written(&self) -> [[f64; 3]; 3] {
+        match (self.source, self.written_in()) {
+            (Primaries::Rec709, Primaries::P3) => rec709_to_p3(),
+            (from, to) => from.matrix_to(to),
+        }
+    }
+
     /// The white level the stage works with.
     pub fn white(&self) -> f64 {
         (self.white_nits.clamp(*WHITE_NITS_RANGE.start(), *WHITE_NITS_RANGE.end())) as f64
@@ -172,7 +212,8 @@ impl HdrOut {
         m + (self.headroom() - 1.0) * t * t
     }
 
-    /// One pixel's SDR codes as nits on the display, Rec.709 primaries.
+    /// One pixel's SDR codes as nits on the display, in the picture's
+    /// primaries.
     pub fn nits(&self, rgb: [f64; 3]) -> [f64; 3] {
         let x = rgb.map(|v| v.clamp(0.0, 1.0).powf(SDR_GAMMA));
         let m = x[0].max(x[1]).max(x[2]);
@@ -183,17 +224,16 @@ impl HdrOut {
     /// One pixel: SDR codes in, the codes the stage writes out (both 0 to 1).
     pub fn apply(&self, rgb: [f64; 3]) -> [f64; 3] {
         let nits = self.nits(rgb);
+        let m = self.to_written();
+        let written: [f64; 3] = std::array::from_fn(|i| (0..3).map(|k| m[i][k] * nits[k]).sum::<f64>());
         match self.target {
-            HdrTarget::Pq => {
-                let m = rec709_to_p3();
-                std::array::from_fn(|i| pq_encode((0..3).map(|k| m[i][k] * nits[k]).sum::<f64>()))
-            }
-            HdrTarget::Proof => nits.map(|n| srgb_encode(n / PEAK_NITS)),
+            HdrTarget::Pq => written.map(pq_encode),
+            HdrTarget::Proof => written.map(|n| srgb_encode(n / PEAK_NITS)),
         }
     }
 
     pub(crate) fn uniforms(&self) -> HdrOutUniforms {
-        let m = rec709_to_p3();
+        let m = self.to_written();
         let row = |i: usize| [m[i][0] as f32, m[i][1] as f32, m[i][2] as f32, 0.0];
         HdrOutUniforms {
             to_out_r: row(0),
@@ -228,7 +268,7 @@ pub(crate) struct HdrOutUniforms {
 mod tests {
     use super::*;
 
-    const AT_64: HdrOut = HdrOut { white_nits: 64.0, target: HdrTarget::Pq };
+    const AT_64: HdrOut = HdrOut::of(64.0, HdrTarget::Pq);
 
     #[test]
     fn the_pq_curve_is_the_standards() {
@@ -261,7 +301,7 @@ mod tests {
     #[test]
     fn shadows_and_mid_tones_are_the_sdr_exports() {
         for white in [48.0f32, 64.0, 80.0] {
-            let stage = HdrOut { white_nits: white, target: HdrTarget::Pq };
+            let stage = HdrOut::of(white, HdrTarget::Pq);
             for rgb in [[0.0, 0.0, 0.0], [0.18, 0.18, 0.18], [0.5, 0.5, 0.5], [0.72, 0.3, 0.1], [0.2, 0.7, 0.45]] {
                 let nits = stage.nits(rgb);
                 for c in 0..3 {
@@ -279,7 +319,7 @@ mod tests {
     #[test]
     fn white_reaches_the_peak_and_the_curve_only_rises() {
         for white in [40.0f32, 64.0, 100.0, 108.0] {
-            let stage = HdrOut { white_nits: white, target: HdrTarget::Pq };
+            let stage = HdrOut::of(white, HdrTarget::Pq);
             assert!((stage.nits([1.0; 3])[0] - PEAK_NITS).abs() < 1e-9);
             let mut last = -1.0;
             for i in 0..=4096 {
@@ -304,7 +344,7 @@ mod tests {
     /// and the picture is the SDR picture's light with its white at the peak.
     #[test]
     fn at_the_peak_the_picture_is_the_sdr_picture() {
-        let stage = HdrOut { white_nits: 108.0, target: HdrTarget::Proof };
+        let stage = HdrOut::of(108.0, HdrTarget::Proof);
         for rgb in [[0.0, 0.0, 0.0], [0.3, 0.6, 0.9], [1.0, 1.0, 1.0], [0.95, 0.2, 0.7]] {
             let (nits, out) = (stage.nits(rgb), stage.apply(rgb));
             for c in 0..3 {
@@ -332,7 +372,7 @@ mod tests {
     #[test]
     fn the_proof_shows_every_level_at_its_share_of_the_peak() {
         for white in [48.0f32, 64.0, 90.0] {
-            let stage = HdrOut { white_nits: white, target: HdrTarget::Proof };
+            let stage = HdrOut::of(white, HdrTarget::Proof);
             for rgb in [[0.02, 0.02, 0.02], [0.1, 0.1, 0.1], [0.2, 0.2, 0.2], [0.4, 0.4, 0.4], [0.7, 0.7, 0.7], [0.9, 0.9, 0.9],
                         [0.05, 0.3, 0.12], [1.0, 0.8, 0.4]] {
                 let (nits, out) = (stage.nits(rgb), stage.apply(rgb));
@@ -345,7 +385,7 @@ mod tests {
         }
         // What a bare 2.2 power in its place would show in such a window, at the measured white:
         // the level of 0.4 nits (SDR code 0.1) nearly a stop too light, half signal as it should be.
-        let stage = HdrOut { white_nits: 64.0, target: HdrTarget::Proof };
+        let stage = HdrOut::of(64.0, HdrTarget::Proof);
         let too_light = |v: f64| {
             let share = stage.nits([v; 3])[0] / PEAK_NITS;
             (srgb_decode(share.powf(1.0 / 2.2)) / share).log2()
@@ -415,7 +455,7 @@ mod tests {
         let (w, h, px) = all_codes();
         let src = texture16(&dev, w, h, &px);
         for (white, target) in [(64.0f32, HdrTarget::Pq), (64.0, HdrTarget::Proof), (48.0, HdrTarget::Pq), (108.0, HdrTarget::Proof)] {
-            let stage = HdrOut { white_nits: white, target };
+            let stage = HdrOut::of(white, target);
             let plan = crate::gpu::ColorStackPlan { hdr: Some(stage), ..Default::default() };
             assert!(plan.any_active() && plan.writes_hdr() == (target == HdrTarget::Pq));
             let out = dev.apply_color_stack_per_eye_16(&src, w, h, &plan).expect("stack").expect("the stage ran");
@@ -447,7 +487,7 @@ mod tests {
         let cdl = crate::gpu::CdlParams { lift: 0.02, gamma: 1.1, gain: 1.2, shadow: 0.1, highlight: -0.2 };
         let graded = crate::gpu::ColorStackPlan { cdl, ..Default::default() };
         let sdr = read16(&dev, &dev.apply_color_stack_per_eye_16(&src, w, h, &graded).expect("stack").expect("a stage ran"), w, h);
-        let stage = HdrOut { white_nits: 64.0, target: HdrTarget::Pq };
+        let stage = HdrOut::of(64.0, HdrTarget::Pq);
         let both = crate::gpu::ColorStackPlan { hdr: Some(stage), ..graded.clone() };
         let got = read16(&dev, &dev.apply_color_stack_per_eye_16(&src, w, h, &both).expect("stack").expect("a stage ran"), w, h);
         let mut worst = 0.0f64;
@@ -464,8 +504,8 @@ mod tests {
 
     #[test]
     fn a_white_level_outside_the_offered_ones_is_held_to_them() {
-        assert_eq!(HdrOut { white_nits: 5.0, target: HdrTarget::Pq }.white(), 40.0);
-        assert_eq!(HdrOut { white_nits: 500.0, target: HdrTarget::Pq }.white(), 108.0);
+        assert_eq!(HdrOut::of(5.0, HdrTarget::Pq).white(), 40.0);
+        assert_eq!(HdrOut::of(500.0, HdrTarget::Pq).white(), 108.0);
         assert!((AT_64.headroom() - 1.6875).abs() < 1e-12);
     }
 }

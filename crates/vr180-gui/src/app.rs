@@ -1648,15 +1648,28 @@ impl eframe::App for App {
         // immediate viewport, drawn every frame while enabled.
         self.draw_3d_display(ctx);
 
-        // The display match rests on the windows being sRGB to the system:
-        // made sure of while it is on (nothing is written where they are
-        // already, which is the rule), undone when it goes off. After the
-        // 3D display so its window, once it exists, is covered too.
-        let matching = self.display_match_on();
-        let layers = crate::display_colour::set_window_colour_matching(matching);
+        // The colour space the windows are shown in. The proof of an HDR
+        // picture is coded for Display P3, so they are tagged that while it
+        // is on screen. Otherwise the display match rests on them being
+        // sRGB to the system: made sure of while it is on (nothing is
+        // written where they are already, which is the rule), undone when
+        // it goes off. After the 3D display so its window, once it exists,
+        // is covered too.
+        use crate::display_colour::WindowSpace;
+        let space = if self.proof_in_p3() {
+            WindowSpace::DisplayP3
+        } else if self.display_match_on() {
+            WindowSpace::Srgb
+        } else {
+            WindowSpace::AsIs
+        };
+        let layers = crate::display_colour::set_window_space(space);
         if layers > 0 {
-            tracing::info!("display match: {layers} window layer(s) {}",
-                if matching { "tagged sRGB" } else { "given their own colour space back" });
+            tracing::info!("window colour: {layers} window layer(s) {}", match space {
+                WindowSpace::DisplayP3 => "tagged Display P3 (an HDR proof is on screen)",
+                WindowSpace::Srgb => "tagged sRGB",
+                WindowSpace::AsIs => "given their own colour space back",
+            });
         }
 
         // Push slider edits to the running decoder.

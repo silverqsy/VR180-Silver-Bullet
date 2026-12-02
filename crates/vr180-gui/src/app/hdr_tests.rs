@@ -2,6 +2,8 @@ use super::{join_mismatch_text, tr_zh, App, BatchItem, BatchStatus, ExportCodec,
 use crate::decoder::{hdr_possible, AudioFormat, FisheyeOutputMode, Settings};
 use vr180_pipeline::fisheye_export::{AudioTrack, FisheyeExportProjection, LensFrameOut};
 use vr180_pipeline::hdr_out::{HdrOut, HdrTarget};
+use vr180_pipeline::log_display::LogDisplay;
+use vr180_pipeline::raw_color::Primaries;
 use vr180_pipeline::SourceKind;
 
 fn item(source_kind: SourceKind, settings: Settings) -> BatchItem {
@@ -57,10 +59,11 @@ fn the_switch_acts_on_a_clip_that_can_be_the_file() {
     assert!(!hdr_possible(SourceKind::SbsFisheye, &Settings { sbs_dewarp_fisheye: false, ..s.clone() }, false));
     assert_eq!(hdr_possible(SourceKind::SbsFisheye, &Settings { sbs_dewarp_fisheye: true, ..s.clone() }, false), on_a_mac);
 
-    // The preview's plan: a soft proof at the clip's white level, the last stage of the grade.
+    // The preview's plan: a soft proof at the clip's white level, the last stage of the grade
+    // (of an I-Log clip here, whose picture is rendered in P3: see the test below).
     let clip = item(SourceKind::Insta360Insv, hdr(52.0));
     let plan = clip.export_settings().build_color_stack();
-    assert_eq!(plan.hdr, on_a_mac.then_some(HdrOut { white_nits: 52.0, target: HdrTarget::Proof }));
+    assert_eq!(plan.hdr, on_a_mac.then_some(HdrOut { white_nits: 52.0, target: HdrTarget::Proof, source: Primaries::P3, window: Primaries::Rec709 }));
     assert_eq!(plan.any_active(), on_a_mac);
     assert!(!plan.writes_hdr(), "a proof is no HDR file's picture");
     // The settings as kept do not know the clip: no stage.
@@ -88,7 +91,8 @@ fn an_hdr_clip_is_exported_as_its_lens_frame_in_pq() {
         assert_eq!((cfg.projection, cfg.lens_frame), (FisheyeExportProjection::Fisheye, LensFrameOut::FromSource), "{view:?}");
         assert_eq!((cfg.encoder, cfg.bit_depth), (vr180_pipeline::encode::EncoderBackend::VideoToolbox, 10), "{view:?}");
         assert!(cfg.spatial.is_none());
-        assert_eq!(cfg.color_stack.hdr, Some(HdrOut { white_nits: 64.0, target: HdrTarget::Pq }));
+        assert_eq!(cfg.color_stack.hdr, Some(HdrOut { white_nits: 64.0, target: HdrTarget::Pq, source: Primaries::P3, window: Primaries::Rec709 }));
+        assert_eq!(cfg.color_stack.log_display, Some(LogDisplay::ilog(Primaries::P3)));
         assert_eq!(cfg.video_colour(), vr180_pipeline::encode::VideoColour::P3Pq);
         assert_eq!(cfg.audio_track, AudioTrack::Apac);
         // The frame is the lens frame's, as the clip's own Lens Space export would have it.
@@ -106,6 +110,58 @@ fn an_hdr_clip_is_exported_as_its_lens_frame_in_pq() {
     assert!(!App::exports_hdr(&raw.export_settings(), raw.source_kind, &frames));
     assert!(export(&raw, &frames).color_stack.hdr.is_none());
     assert!(App::exports_hdr(&raw.export_settings(), raw.source_kind, &ExportOptions::default()));
+}
+
+/// A clip rendered as HDR is written in P3, and its picture is made in P3
+/// where its source holds colours beyond Rec.709: a raw clip's development
+/// ends in P3, an I-Log clip is rendered by its own curve and primaries in
+/// its LUT's place. Every other clip's picture is Rec.709's, and so is any
+/// clip's with the switch off or in an export that is not the HDR file.
+#[test]
+fn an_hdr_clips_picture_is_in_p3_where_its_source_holds_more() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let plan = |it: &BatchItem| it.export_settings().build_color_stack();
+    let source = |p: &vr180_pipeline::gpu::ColorStackPlan| p.hdr.map(|stage| stage.source);
+
+    // A raw clip: developed into P3, no stage in a LUT's place.
+    let raw = plan(&item(SourceKind::X6Raw, hdr(64.0)));
+    assert_eq!(raw.raw_develop.map(|d| d.output), Some(Primaries::P3));
+    assert_eq!((source(&raw), raw.log_display), (Some(Primaries::P3), None));
+    let raw_off = plan(&item(SourceKind::X6Raw, Settings::default()));
+    assert_eq!((raw_off.raw_develop.map(|d| d.output), raw_off.hdr), (Some(Primaries::Rec709), None));
+
+    // An I-Log clip: its curve and BT.2020 primaries, into P3. The LUT stays in the plan
+    // for its neutral curve.
+    let lut = "<builtin:insta360-x6-ilog-rec709>";
+    let ilog = plan(&item(SourceKind::Insta360Insv, Settings { lut_path: lut.into(), ..hdr(64.0) }));
+    assert_eq!((source(&ilog), ilog.log_display), (Some(Primaries::P3), Some(LogDisplay::ilog(Primaries::P3))));
+    assert!(ilog.lut.is_some(), "the LUT's neutral curve is the picture's tone");
+    let ilog_off = plan(&item(SourceKind::Insta360Insv, Settings { lut_path: lut.into(), ..Default::default() }));
+    assert!(ilog_off.log_display.is_none() && ilog_off.hdr.is_none() && ilog_off.lut.is_some());
+    // A clip of the same camera that says it is not I-Log is rendered as it is.
+    let plain = BatchItem { x6: Some(X6ClipInfo { window: None, ilog: Some(false), paraxial_native: 2086.97, single_lens: false, single_eye: false }), ..item(SourceKind::Insta360Insv, hdr(64.0)) };
+    assert_eq!((source(&plan(&plain)), plan(&plain).log_display), (Some(Primaries::Rec709), None));
+
+    // Other cameras: the picture their LUT or their file gives, Rec.709's.
+    for kind in [SourceKind::DjiOsv, SourceKind::GoProEac] {
+        let p = plan(&item(kind, hdr(64.0)));
+        assert_eq!((source(&p), p.log_display), (Some(Primaries::Rec709), None), "{kind:?}");
+    }
+
+    // The proof is for the window it is drawn in: sRGB unless the worker is told the window is Display P3.
+    let told = Settings { hdr_window_p3: true, ..item(SourceKind::X6Raw, hdr(64.0)).export_settings() }.build_color_stack();
+    assert_eq!(told.hdr.map(|s| (s.target, s.window)), Some((HdrTarget::Proof, Primaries::P3)));
+    assert_eq!(raw.hdr.map(|s| s.window), Some(Primaries::Rec709));
+
+    // The HDR file: PQ from the P3 picture. A raw clip's DNG frames, which are no HDR file:
+    // the Rec.709 development, nothing in a LUT's place.
+    let file = export(&item(SourceKind::X6Raw, hdr(64.0)), &ExportOptions::default());
+    assert_eq!(file.color_stack.hdr, Some(HdrOut { white_nits: 64.0, target: HdrTarget::Pq, source: Primaries::P3, window: Primaries::Rec709 }));
+    assert_eq!(file.color_stack.raw_develop.map(|d| d.output), Some(Primaries::P3));
+    let frames = export(&item(SourceKind::X6Raw, hdr(64.0)), &ExportOptions { raw_dng_sequence: true, ..Default::default() });
+    assert_eq!((frames.color_stack.raw_develop.map(|d| d.output), frames.color_stack.hdr, frames.color_stack.log_display), (Some(Primaries::Rec709), None, None));
 }
 
 /// The file an HDR clip is written as, and the part that is written first.

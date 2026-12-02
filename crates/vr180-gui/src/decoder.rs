@@ -485,6 +485,13 @@ pub struct Settings {
     /// or an export gets, from the clip's kind; never persisted.
     #[serde(skip)]
     pub hdr_source: bool,
+    /// The window the HDR proof is drawn in is shown as Display P3 (the app
+    /// tags it so while the proof is on screen: `display_colour`), so the
+    /// proof is coded for that and shows what the picture holds beyond
+    /// Rec.709. Only ever set on the copy the preview's worker gets; never
+    /// persisted. Off: a proof for a window, or a file, that is sRGB.
+    #[serde(skip)]
+    pub hdr_window_p3: bool,
     /// Raw development of a raw (Bayer) video clip: white balance and the
     /// tone controls. Ignored for every other source.
     pub raw: vr180_pipeline::raw_tone::RawSettings,
@@ -637,6 +644,7 @@ impl Default for Settings {
             single_eye: false,
             ilog_source: false,
             hdr_source: false,
+            hdr_window_p3: false,
             raw: Default::default(),
             raw_source: false,
             raw_camera: None,
@@ -755,6 +763,7 @@ pub fn restrict_to_dng_metadata(plan: &mut vr180_pipeline::gpu::ColorStackPlan) 
     plan.auto_eye_match = None;
     plan.log_exposure = None;
     plan.hdr = None;
+    plan.log_display = None;
     plan.tone = plan.tone.take().and_then(|stage| {
         let settings = ToneSettings { temperature: stage.settings.temperature, tint: stage.settings.tint, ..Default::default() };
         (!settings.is_identity()).then_some(LinearTone { settings, pre_stops: 0.0, ..stage })
@@ -1014,12 +1023,25 @@ impl Settings {
         // `EyeMatchState` (fisheye preview arms, export) act on it; the
         // source-kind gate lives at those call sites.
         plan.auto_eye_match = if self.auto_eye_match { Some(self.auto_eye_match_mode) } else { None };
+        // The primaries the picture is rendered in. A clip rendered as HDR
+        // is written in P3, and where its source holds colours beyond
+        // Rec.709 its picture is made in P3 from the start: a raw clip's
+        // development ends in P3, and an I-Log clip is rendered by its own
+        // curve and primaries where its LUT would end in Rec.709 (below).
+        // Every other clip's picture is Rec.709's, HDR or not.
+        use vr180_pipeline::raw_color::Primaries;
+        let wide = self.hdr_on() && !self.still_dng_mode;
+        let mut picture = Primaries::Rec709;
         // A raw clip's eyes are the camera's linear RGB: developed first.
         if self.raw_source {
+            if wide {
+                picture = Primaries::P3;
+            }
             plan.raw_develop = Some(vr180_pipeline::raw_tone::RawDevelop {
                 camera: self.raw_camera.unwrap_or(vr180_pipeline::raw_color::RawCamera::X6),
                 settings: raw,
                 measure: vr180_pipeline::raw_tone::Measure::Wait,
+                output: picture,
             });
         }
         // Exposure given beyond normal at the shoot, taken back out in the
@@ -1051,6 +1073,15 @@ impl Settings {
                 plan.lut = Some((lut, self.lut_intensity.clamp(0.0, 1.0)));
             }
         }
+        // An I-Log clip rendered as HDR: its codes are taken to the scene's
+        // light by the camera's published curve, from its BT.2020 primaries
+        // to P3, and rendered with the LUT's neutral curve, in the LUT's
+        // place (`vr180_pipeline::log_display`). The LUT stays in the plan
+        // for that curve; it is not run.
+        if wide && self.ilog_source && !self.raw_source {
+            plan.log_display = Some(vr180_pipeline::log_display::LogDisplay::ilog(Primaries::P3));
+            picture = Primaries::P3;
+        }
         plan.sharpen = vr180_pipeline::gpu::SharpenParams {
             amount: self.sharpen_amount.max(0.0),
             sigma: self.sharpen_radius.max(0.1),
@@ -1063,6 +1094,8 @@ impl Settings {
             plan.hdr = Some(vr180_pipeline::hdr_out::HdrOut {
                 white_nits: self.hdr_white_nits,
                 target: vr180_pipeline::hdr_out::HdrTarget::Proof,
+                source: picture,
+                window: if self.hdr_window_p3 { Primaries::P3 } else { Primaries::Rec709 },
             });
         }
         if self.still_dng_mode {

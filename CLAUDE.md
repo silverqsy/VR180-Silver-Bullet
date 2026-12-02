@@ -7222,9 +7222,10 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       either set of primaries (the matrix to P3 has no negative term and
       its rows sum to 1), so the headset cuts nothing the file holds: a
       flat highlight is one the grade pressed flat, and the proof shows
-      it at the screen's white. The colours are Rec.709's in both: the
-      file's P3 is the container, nothing more saturated than Rec.709
-      reaches this stage. It is NOT a rendering of the scene's light:
+      it at the screen's white. (As first built the colours were
+      Rec.709's in both and the file's P3 a container; a raw clip and an
+      I-Log clip now reach this stage in P3: see "The picture in P3"
+      below.) It is NOT a rendering of the scene's light:
       the highlights are what the grade presses against white, spread
       out again. (Nothing above code 1 survives any stage of the stack,
       which works in `Rgba16Unorm`; a rendering from a raw clip's own
@@ -7305,15 +7306,91 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       at half signal and above within 3 %. It is the sRGB code now
       (`the_proof_shows_every_level_at_its_share_of_the_peak`), and the
       GPU stage is that arithmetic for every code as before.
+    - **The picture in P3 (2026-12-02, the same day).** The file's P3
+      was a container: every clip's picture was Rec.709's, converted.
+      Now a clip rendered as HDR has its picture made in P3 where its
+      source holds more (`raw_color::Primaries`; decided in
+      `Settings::build_color_stack`, `wide` = `hdr_on()`):
+      - **A raw clip**: `RawDevelop::output` = `Primaries::P3`, and the
+        development's last matrix is `prophoto_to(P3)` =
+        Rec.709 → P3 after ProPhoto → Rec.709, so a colour Rec.709 holds
+        is the same light in both and only what Rec.709 cut off
+        differs. Nothing else of the development moves.
+      - **An Insta360 I-Log clip**: `ColorStackPlan::log_display`
+        (`log_display.rs`, `shaders/log_display.wgsl`), a stage IN THE
+        LUT'S PLACE (stage 2 of `record_color_stack`: with it in the
+        plan the LUT is not run). By Insta360's "I-Log White Paper"
+        (June 2026: the log curve and BT.2020 primaries with a D65
+        white; it states nothing about a display): codes → scene light
+        (`LogCurve::INSTA360_ILOG`) → BT.2020 to P3 (one matrix) → each
+        channel as the code of its light, the largest and the smallest
+        through the NEUTRAL curve of the plan's LUT
+        (`log_display::neutral_table`: `tone_gpu::lut_grey` at 1025
+        codes, the identity without a LUT), the middle channel keeping
+        its place between them, counted in scene light and laid out on
+        display light (codes ^ 2.2): the way `raw_tone` applies its
+        curves, after the DNG reference. A grey is what the LUT shows
+        for it (within a twentieth of a 10-bit code: the table is
+        straight between samples), so the tones are the LUT's and the
+        tone stage's own reading of the rendering
+        (`ColorStackPlan::shown`, from the LUT that stays in the plan)
+        still holds. The colours are NOT the LUT's: measured on its
+        lattice, Insta360's LUT is no matrix and curve (next to its
+        grey axis it acts as a matrix 1.1 to 2.2 times as far from the
+        identity as BT.2020 → Rec.709, changing with the level), and
+        on a frame of a street in sun the stage rendered into Rec.709
+        differs from the LUT by 2.7 of a 10-bit code at the median and
+        36 at the 95th percentile, nearly all of it blue (a clear sky
+        comes out lighter and less violet). Each plain way of putting a
+        colour through the curve (per channel, largest and smallest,
+        by a level between the largest channel and the luminance) was
+        about as far from the LUT as the next (10 to 12 codes mean), so
+        the one the raw development already uses was taken.
+      - **Every other clip**: its Rec.709 picture, as before
+        (`HdrOut::source` = `Rec709`).
+      - **The HDR stage** takes the picture's primaries
+        (`HdrOut::source`) and writes P3 for a file (the identity from
+        a P3 picture) or the window's primaries for a proof
+        (`HdrOut::window`: an sRGB window cuts a P3 picture off at
+        Rec.709's, so the preview's window is tagged Display P3 while a
+        proof is on screen: `display_colour::set_window_space`, asked
+        for every frame in `App::update`; `Settings::hdr_window_p3` on
+        the worker's copy). Everything else drawn in that window is
+        read as P3 meanwhile: greys unchanged, the app's coloured
+        controls a little more saturated. A snapshot of such a proof
+        carries the system's Display P3 profile. An export that is not
+        the HDR file (a raw clip's DNG frames) is built as for a clip
+        that is not HDR (`build_export_cfg`).
+      - **Checked.** `log_display` tests (the paper's table and
+        primaries; greys against the LUT; a colour's channels; P3 keeps
+        what Rec.709 loses; the GPU stage against the f64 arithmetic
+        for every code, with the LUT, without, in both primaries:
+        within 8 of 65535), `raw_color` (the matrices, a colour inside
+        Rec.709 the same light in both developments), `hdr_out` as
+        before (a Rec.709 picture and an sRGB window give what they
+        gave), the window's tags round trip, which clips get which
+        picture (`hdr_tests`). On real frames through the harness: the
+        I-Log clip's P3 picture against the arithmetic on its own
+        codes, median 0.6 of a 10-bit code; the HDR picture against the
+        stage on that picture, 0.4; near-grey pixels against the LUT's
+        picture, 0.5; a raw recording developed into P3 and taken to
+        Rec.709 against its Rec.709 development, 0.6 where both hold
+        the colour. On that street in sun 0.05 % of the I-Log picture
+        and 5 % of the raw one lie outside Rec.709. Tests: pipeline
+        351, gui 103.
+      - **Not done.** Not seen in the window: the Display P3 tag, the
+        proof in it, the controls' colours meanwhile. Not seen on a
+        headset. The stored lists were not run again (with the switch
+        off no stage here is in a plan). Other log clips (D-Log M,
+        GP-Log) keep their LUT's Rec.709. A colour beyond P3 is cut off
+        at P3's, channel by channel. Windows has not compiled it.
     - **Not done.** The proof's brightness is relative: the screen's
       white stands for 108 nits whatever the screen is set to. How the
       headset shows an SDR file's SHADOWS is not measured: the 2.2 curve
       was read at half signal only, so under a few nits "the SDR export
       as the headset shows it" is taken on trust. Nothing marks a
       clipped highlight (the proof shows it flat, at the screen's
-      white). No colour outside Rec.709 is made: a wider rendering of a
-      raw clip, and a preview window that could show P3, are not built.
-      Blackmagic RAW, QooCam and generic side-by-side clips take the
+      white). Blackmagic RAW, QooCam and generic side-by-side clips take the
       same stage and encoder path and were not run. The rate of a
       13120 × 6560 export is that of the SDR one (1.5 frames a second
       from enhanced frames).

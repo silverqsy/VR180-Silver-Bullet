@@ -2,24 +2,26 @@
 // as HDR (`hdr_out.rs` on the Rust side, where the same arithmetic is written
 // out in f64 and the reasons are given).
 //
-// The picture that comes in is the SDR one: codes 0 to 1, Rec.709 primaries.
-// Each pixel:
+// The picture that comes in is the SDR one: codes 0 to 1, in Rec.709
+// primaries or in P3. Each pixel:
 //
 //     x     = v ^ gamma                        light, 1 = SDR white
 //     m     = max(x.r, x.g, x.b)
 //     E(m)  = m + (peak / white - 1) * ((m - knee) / (1 - knee))^2   above the knee
-//     nits  = x * E(m) / m * white             Rec.709 primaries
+//     nits  = x * E(m) / m * white             the picture's primaries
+//     lit   = to_out * nits                    the primaries of what is written
 //
-// and then one of two encodings: the PQ curve on the light in the output's
-// primaries (what an HDR file holds), or the nits over the peak as an sRGB
-// code (what the preview shows: its window is shown as sRGB, so every level
-// takes that share of the screen's light).
+// and then one of two encodings of `lit`: the PQ curve (what an HDR file
+// holds, in P3), or the light over the peak as an sRGB code (what the
+// preview shows: its window is shown as sRGB or as Display P3, so every
+// level takes that share of the screen's light).
 //
 // The 16-bit variant is produced at pipeline-creation time by the usual
 // `rgba8unorm, write` → `rgba16unorm, write` replacement.
 
 struct HdrOutParams {
-    // Rows of the matrix from Rec.709 light to the output's primaries.
+    // Rows of the matrix from the picture's primaries to those of what is
+    // written (P3 for a file; the window's for a proof).
     to_out_r: vec4<f32>,
     to_out_g: vec4<f32>,
     to_out_b: vec4<f32>,
@@ -69,7 +71,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let nits = x * (spread / max(m, 1e-6) * u.white);
     let lit = vec3<f32>(dot(u.to_out_r.xyz, nits), dot(u.to_out_g.xyz, nits), dot(u.to_out_b.xyz, nits));
     let held = pq(lit);
-    let shown = srgb(nits / u.peak);
+    let shown = srgb(lit / u.peak);
     let rgb = select(held, shown, vec3<bool>(u.proof > 0.5));
     textureStore(out_tex, vec2<i32>(gid.xy), vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), px.a));
 }

@@ -116,6 +116,10 @@ pub struct Device {
     /// HDR output, the last stage of a clip rendered as HDR (8/16-bit).
     hdr_out: PerPixelPipeline,
     hdr_out_16: PerPixelPipeline,
+    /// A log clip rendered by its camera's curve and primaries, in the
+    /// LUT's place (8/16-bit).
+    log_display: PerPixelPipeline,
+    log_display_16: PerPixelPipeline,
     gaussian_blur: GaussianBlur1dPipeline,
     sharpen_combine: SharpenCombinePipeline,
     mid_detail_combine: MidDetailCombinePipeline,
@@ -419,6 +423,14 @@ impl Device {
             &HDR_OUT_WGSL.replace("rgba8unorm, write", "rgba16unorm, write"),
             std::mem::size_of::<crate::hdr_out::HdrOutUniforms>() as u64,
         );
+        let log_display = PerPixelPipeline::create(
+            &device, "log_display", LOG_DISPLAY_WGSL, crate::log_display::UNIFORM_BYTES,
+        );
+        let log_display_16 = PerPixelPipeline::create_16bit(
+            &device, "log_display_16",
+            &LOG_DISPLAY_WGSL.replace("rgba8unorm, write", "rgba16unorm, write"),
+            crate::log_display::UNIFORM_BYTES,
+        );
         let gaussian_blur = GaussianBlur1dPipeline::create(&device);
         let sharpen_combine = SharpenCombinePipeline::create(&device);
         let mid_detail_combine = MidDetailCombinePipeline::create(&device);
@@ -465,6 +477,7 @@ impl Device {
             eye_match_hist, eye_match_reduce, eye_offset_apply, eye_offset_apply_16,
             log_exposure, log_exposure_16,
             hdr_out, hdr_out_16,
+            log_display, log_display_16,
             gaussian_blur, sharpen_combine, mid_detail_combine, downsample_4x,
             gaussian_blur_16, sharpen_combine_16,
             mid_detail_combine_16, downsample_4x_16,
@@ -2130,6 +2143,7 @@ const EYE_MATCH_REDUCE_WGSL: &str = include_str!("shaders/eye_match_reduce.wgsl"
 const EYE_OFFSET_APPLY_WGSL: &str = include_str!("shaders/eye_offset_apply.wgsl");
 const LOG_EXPOSURE_WGSL: &str = include_str!("shaders/log_exposure.wgsl");
 const HDR_OUT_WGSL: &str = include_str!("shaders/hdr_out.wgsl");
+const LOG_DISPLAY_WGSL: &str = include_str!("shaders/log_display.wgsl");
 const GAUSSIAN_BLUR_1D_WGSL: &str = include_str!("shaders/gaussian_blur_1d.wgsl");
 const SHARPEN_COMBINE_WGSL: &str = include_str!("shaders/sharpen_combine.wgsl");
 const MID_DETAIL_COMBINE_WGSL: &str = include_str!("shaders/mid_detail_combine.wgsl");
@@ -4843,6 +4857,14 @@ pub struct ColorStackPlan {
     /// (PQ codes in P3 primaries for a file, a soft proof for a preview), so
     /// nothing that reads Rec.709 codes may follow it. `None` = off.
     pub hdr: Option<crate::hdr_out::HdrOut>,
+    /// A log clip rendered for the display by its camera's curve and
+    /// primaries ([`crate::log_display`]), IN PLACE of the 3D LUT: with it
+    /// in the plan the LUT is not run, and only its neutral curve is used
+    /// (as the tone the picture is rendered with, and as what the tone
+    /// stage counts the picture as showing). For a clip rendered as HDR,
+    /// whose picture is wanted in wider primaries than a LUT ends in.
+    /// `None` = off: the LUT renders the clip.
+    pub log_display: Option<crate::log_display::LogDisplay>,
     /// "BeyondVR Hack": scale each eye about its own (half-)center at the
     /// very END of the stack, padding the revealed border with black.
     /// 1.0 = off. Export-only — the preview plan never sets it.
@@ -4892,6 +4914,7 @@ impl Default for ColorStackPlan {
             log_exposure: None,
             tone: None,
             hdr: None,
+            log_display: None,
             eye_scale: 1.0,
             raw_develop: None,
             raw_reference: None,
@@ -4918,6 +4941,7 @@ impl ColorStackPlan {
             || self.eye_scale != 1.0
             || self.raw_develop.is_some()
             || self.hdr.is_some()
+            || self.log_display.is_some()
     }
 
     /// The plan writes an HDR file's picture (PQ codes in P3 primaries):
@@ -6168,6 +6192,30 @@ impl Device {
 
     /// Record the HDR output stage into `dst` (Rgba8Unorm, or Rgba16Unorm
     /// when `wide`).
+    /// A log clip rendered by its curve and primaries, with the neutral
+    /// curve of the plan's LUT (the identity without one).
+    fn record_log_display(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        src: &wgpu::Texture,
+        dst: &wgpu::Texture,
+        stage: crate::log_display::LogDisplay,
+        lut: Option<(&vr180_core::color::Cube3DLut, f32)>,
+        wide: bool,
+    ) {
+        let pipeline = if wide { &self.log_display_16 } else { &self.log_display };
+        let data = stage.uniform_data(&crate::log_display::neutral_table(lut));
+        let uni = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("log_display_u"),
+            size: crate::log_display::UNIFORM_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&uni, 0, bytemuck::cast_slice(&data));
+        let dims = (dst.width(), dst.height());
+        self.record_per_pixel(encoder, "log_display", pipeline, src, dst, &uni, dims);
+    }
+
     fn record_hdr_out(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -6939,8 +6987,19 @@ impl Device {
             intermediates.push(next);
             current_idx = Some(intermediates.len() - 1);
         }
-        // 2. 3D LUT.
-        if let (Some((_, intensity)), Some(ref lr)) = (&plan.lut, lut_resources) {
+        // 2. 3D LUT; or, for a log clip whose picture is wanted in wider
+        //    primaries than the LUT ends in, the clip's own curve and
+        //    primaries in its place, with the LUT's neutral curve.
+        if let Some(stage) = plan.log_display {
+            let next = make("logdisp", w, h);
+            let prev = match current_idx {
+                Some(i) => &intermediates[i],
+                None => src,
+            };
+            self.record_log_display(encoder, prev, &next, stage, plan.lut.as_ref().map(|(l, k)| (l, *k)), wide);
+            intermediates.push(next);
+            current_idx = Some(intermediates.len() - 1);
+        } else if let (Some((_, intensity)), Some(ref lr)) = (&plan.lut, lut_resources) {
             let next = make("lut", w, h);
             let prev = match current_idx {
                 Some(i) => &intermediates[i],

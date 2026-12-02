@@ -126,11 +126,20 @@ impl App {
         let (dir, name) = saved_frame_place(&src, self.batch_out_dir.as_deref(), frame_idx);
         let name = unused_frame_name(&name, |n| dir.join(format!("{n}.jpg")).exists());
         let path = dir.join(format!("{name}.jpg"));
+        // The proof of an HDR picture is coded for the Display P3 window it
+        // is shown in: the file says so, and a viewer then shows what the
+        // window showed. (Every other snapshot is sRGB and says nothing.)
+        let profile = self.proof_in_p3().then(crate::display_colour::display_p3_profile).flatten();
         let result = (|| -> anyhow::Result<()> {
             let rgb = self.pipeline.read_texture_rgb8(&tex, w, h)?;
             std::fs::create_dir_all(&dir)?;
             let file = std::io::BufWriter::new(std::fs::File::create(&path)?);
             let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(file, 92);
+            if let Some(icc) = profile {
+                use image::ImageEncoder;
+                // (A file without the profile is still the picture; a viewer reads it as sRGB.)
+                let _ = enc.set_icc_profile(icc);
+            }
             enc.encode(&rgb, w, h, image::ExtendedColorType::Rgb8)?;
             Ok(())
         })();

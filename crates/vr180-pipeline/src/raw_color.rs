@@ -20,7 +20,10 @@
 //!    white)`, scaled so the camera white lands on the working white. The
 //!    working space is linear ProPhoto RGB (ROMM primaries, D50).
 //! 4. Working → output is a fixed matrix (ProPhoto D50 → Rec.709 / sRGB
-//!    primaries D65, Bradford adapted).
+//!    primaries D65, Bradford adapted), or that matrix followed by Rec.709 →
+//!    P3 where the picture is wanted in the wider primaries
+//!    ([`Primaries`], [`prophoto_to`]): the same light for every colour
+//!    Rec.709 holds, and what lies beyond it kept as far as P3 reaches.
 //!
 //! Everything here is `f64` on the CPU: it runs once per settings change
 //! and hands the GPU a few constants.
@@ -146,9 +149,57 @@ pub fn prophoto_luma() -> [f64; 3] {
     prophoto_to_xyz()[1]
 }
 
-/// The red, green and blue of Rec.709 (and sRGB), and of Rec.2020.
+/// The red, green and blue of Rec.709 (and sRGB), of Rec.2020, and of P3.
 pub const REC709_PRIMARIES: [Xy; 3] = [Xy { x: 0.64, y: 0.33 }, Xy { x: 0.30, y: 0.60 }, Xy { x: 0.15, y: 0.06 }];
 pub const REC2020_PRIMARIES: [Xy; 3] = [Xy { x: 0.708, y: 0.292 }, Xy { x: 0.170, y: 0.797 }, Xy { x: 0.131, y: 0.046 }];
+pub const P3_PRIMARIES: [Xy; 3] = [Xy { x: 0.680, y: 0.320 }, Xy { x: 0.265, y: 0.690 }, Xy { x: 0.150, y: 0.060 }];
+
+/// The primaries a picture's code values are in. The white is D65 in both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Primaries {
+    /// Rec.709 (sRGB's): what every clip is rendered in unless a stage says
+    /// otherwise.
+    #[default]
+    Rec709,
+    /// P3 with a D65 white (Display P3's, and an HDR file's): the picture of
+    /// a clip rendered as HDR whose source holds colours beyond Rec.709.
+    P3,
+}
+
+impl Primaries {
+    pub fn xy(self) -> [Xy; 3] {
+        match self {
+            Primaries::Rec709 => REC709_PRIMARIES,
+            Primaries::P3 => P3_PRIMARIES,
+        }
+    }
+
+    /// Linear light in these primaries → the same light in `to`. To itself:
+    /// the identity, exactly.
+    pub fn matrix_to(self, to: Primaries) -> M3 {
+        if self == to {
+            return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        }
+        convert_primaries(self.xy(), to.xy())
+    }
+}
+
+/// Linear light in the primaries `from` → the same light in the primaries
+/// `to`, both with a D65 white (a grey keeps its three numbers).
+pub fn convert_primaries(from: [Xy; 3], to: [Xy; 3]) -> M3 {
+    mul(&invert(&rgb_to_xyz(to, Xy::D65)).expect("a colour space's matrix is regular"), &rgb_to_xyz(from, Xy::D65))
+}
+
+/// Linear ProPhoto → linear light in the primaries a picture is wanted in.
+/// For P3 it is [`prophoto_to_rec709`] followed by Rec.709 → P3, so a colour
+/// Rec.709 holds is the same light in either picture, and only what Rec.709
+/// would have cut off differs.
+pub fn prophoto_to(out: Primaries) -> M3 {
+    match out {
+        Primaries::Rec709 => prophoto_to_rec709(),
+        Primaries::P3 => mul(&Primaries::Rec709.matrix_to(Primaries::P3), &prophoto_to_rec709()),
+    }
+}
 
 /// A linear RGB space → XYZ under the space's own white: its three
 /// primaries, each scaled so that (1, 1, 1) is `white` at Y = 1.
@@ -370,6 +421,42 @@ mod tests {
         let green = apply(&prophoto_to_rec709(), [0.0, 1.0, 0.0]);
         assert!(green[0] < 0.0 && green[1] > 1.0, "{green:?}");
         assert!(close(prophoto_luma().iter().sum::<f64>(), 1.0, 1e-12));
+    }
+
+    /// The wider picture: the published Rec.709 → P3 matrix; a colour inside
+    /// Rec.709 is the same light developed to either; one outside it keeps
+    /// in P3 what Rec.709 cuts off.
+    #[test]
+    fn a_picture_in_p3_holds_what_rec709_holds_and_more() {
+        let m = Primaries::Rec709.matrix_to(Primaries::P3);
+        let published = [[0.822462, 0.177538, 0.0], [0.033194, 0.966806, 0.0], [0.017083, 0.072397, 0.910520]];
+        for i in 0..3 { for j in 0..3 { assert!(close(m[i][j], published[i][j], 2e-6), "[{i}][{j}] = {}", m[i][j]); } }
+        let id = Primaries::P3.matrix_to(Primaries::P3);
+        assert_eq!(id, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        let back = mul(&Primaries::P3.matrix_to(Primaries::Rec709), &m);
+        for i in 0..3 { for j in 0..3 { assert!(close(back[i][j], if i == j { 1.0 } else { 0.0 }, 1e-12)); } }
+        assert_eq!(prophoto_to(Primaries::Rec709), prophoto_to_rec709());
+        // Developed to P3 and taken to Rec.709: the Rec.709 development.
+        let to_709 = Primaries::P3.matrix_to(Primaries::Rec709);
+        for work in [[0.2, 0.2, 0.2], [0.5, 0.3, 0.2], [0.1, 0.4, 0.3], [0.0, 1.0, 0.0]] {
+            let (narrow, wide) = (apply(&prophoto_to_rec709(), work), apply(&prophoto_to(Primaries::P3), work));
+            let again = apply(&to_709, wide);
+            for c in 0..3 { assert!(close(again[c], narrow[c], 1e-12), "{work:?}: {again:?} for {narrow:?}"); }
+        }
+        // A mild colour is inside both; a strong red is past Rec.709's and
+        // inside P3; ProPhoto's own green is outside both, less far outside P3.
+        let inside = |v: [f64; 3]| v.iter().all(|c| *c > 0.0 && *c < 1.0);
+        assert!(inside(apply(&prophoto_to_rec709(), [0.5, 0.3, 0.2])) && inside(apply(&prophoto_to(Primaries::P3), [0.5, 0.3, 0.2])));
+        let (narrow, wide) = (apply(&prophoto_to_rec709(), [0.6, 0.2, 0.1]), apply(&prophoto_to(Primaries::P3), [0.6, 0.2, 0.1]));
+        assert!(narrow[0] > 1.0 && inside(wide), "{narrow:?} / {wide:?}");
+        let least = |v: [f64; 3]| v.iter().cloned().fold(f64::MAX, f64::min);
+        let (narrow, wide) = (apply(&prophoto_to_rec709(), [0.0, 1.0, 0.0]), apply(&prophoto_to(Primaries::P3), [0.0, 1.0, 0.0]));
+        assert!(least(narrow) < least(wide) && least(wide) < 0.0, "{narrow:?} / {wide:?}");
+        // From BT.2020, the published matrices.
+        let m = convert_primaries(REC2020_PRIMARIES, REC709_PRIMARIES);
+        assert!(close(m[0][0], 1.6605, 1e-4) && close(m[0][1], -0.5876, 1e-4) && close(m[2][2], 1.1187, 1e-4), "{m:?}");
+        let m = convert_primaries(REC2020_PRIMARIES, P3_PRIMARIES);
+        assert!(close(m[0][0], 1.3436, 1e-4) && close(m[1][1], 1.0758, 1e-4) && close(m[2][2], 1.0168, 1e-4), "{m:?}");
     }
 
     #[test]

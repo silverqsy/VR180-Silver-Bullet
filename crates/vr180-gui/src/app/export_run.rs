@@ -380,9 +380,15 @@ impl App {
                 let (w, h) = opts.enhanced_eye_dims(native_eye);
                 if projection == vr180_pipeline::fisheye_export::FisheyeExportProjection::Fisheye { (w.min(h), w.min(h)) } else { (w, h) }
             });
-        let mut color_stack = settings.build_color_stack();
         // The plan's HDR stage is the preview's soft proof: an HDR export
-        // writes the picture itself, and no other export has the stage.
+        // writes the picture itself. No other export has the stage, nor the
+        // wider picture a clip rendered as HDR is given: it is built as for
+        // a clip that is not one.
+        let mut color_stack = if hdr {
+            settings.build_color_stack()
+        } else {
+            Settings { hdr_source: false, ..settings.clone() }.build_color_stack()
+        };
         color_stack.hdr = color_stack.hdr.filter(|_| hdr)
             .map(|stage| vr180_pipeline::hdr_out::HdrOut { target: vr180_pipeline::hdr_out::HdrTarget::Pq, ..stage });
         // Automatic eye-exposure matching is an X6 feature (independent

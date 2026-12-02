@@ -68,15 +68,47 @@ pub fn available() -> bool {
     cfg!(target_os = "macos")
 }
 
-/// With `on`, make sure the Metal layer of every window of the app is sRGB
-/// to the system, which then colour-matches what is drawn in it to the
-/// display it is on. A layer that carries anything else (or nothing) is
-/// tagged sRGB and what it carried is remembered; with `on` false exactly
-/// those layers get it back. A layer that is sRGB already is never written.
-/// Returns how many layers it wrote. Cheap enough to call every frame. Main
-/// thread only; a no-op off macOS.
+/// The colour space the app's windows are shown in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowSpace {
+    /// Whatever the system gave them (sRGB, for a configured surface).
+    AsIs,
+    /// sRGB, made sure of: what the match to Apple playback rests on.
+    Srgb,
+    /// Display P3, for the proof of an HDR picture that is in P3 primaries:
+    /// an sRGB window would cut its colours off at Rec.709's. Everything
+    /// else drawn in the window is then read as P3 too: a grey is the same
+    /// grey, and the app's few coloured controls come out a little more
+    /// saturated for as long as the proof is on screen.
+    DisplayP3,
+}
+
+/// Make the Metal layer of every window of the app carry `space` to the
+/// system, which then colour-matches what is drawn in it to the display it
+/// is on. A layer that carries anything else (or nothing) is tagged, and
+/// what it carried first is remembered; with [`WindowSpace::AsIs`] exactly
+/// those layers get it back. A layer that carries the space already is
+/// never written. Returns how many layers it wrote. Cheap enough to call
+/// every frame. Main thread only; a no-op off macOS.
+pub fn set_window_space(space: WindowSpace) -> usize {
+    platform::set_window_space(space)
+}
+
+/// With `on`, the windows are sRGB to the system ([`WindowSpace::Srgb`]);
+/// without, they are as the system gave them.
 pub fn set_window_colour_matching(on: bool) -> usize {
-    platform::set_window_colour_matching(on)
+    set_window_space(if on { WindowSpace::Srgb } else { WindowSpace::AsIs })
+}
+
+/// The system's Display P3 profile, for a picture saved from a window that
+/// is shown as that (a snapshot of an HDR proof): with it in the file a
+/// viewer shows the colours the window showed. `None` where there is no
+/// such profile to read.
+pub fn display_p3_profile() -> Option<Vec<u8>> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    std::fs::read("/System/Library/ColorSync/Profiles/Display P3.icc").ok().filter(|icc| icc.len() > 128)
 }
 
 /// Which of the preview's draws a paint is: each has its own small uniform
@@ -397,6 +429,7 @@ mod platform {
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         static kCGColorSpaceSRGB: *const c_void;
+        static kCGColorSpaceDisplayP3: *const c_void;
         fn CGColorSpaceCreateWithName(name: *const c_void) -> *mut CGColorSpace;
         fn CGColorSpaceRetain(space: *mut CGColorSpace) -> *mut CGColorSpace;
         fn CGColorSpaceRelease(space: *mut CGColorSpace);
@@ -406,29 +439,29 @@ mod platform {
         fn CFEqual(a: *const c_void, b: *const c_void) -> u8;
     }
 
-    /// A layer this module tagged sRGB, with what it carried before
-    /// (retained; null for nothing).
+    /// A layer this module tagged, with what it carried before the first
+    /// time (retained; null for nothing).
     pub(super) struct Retagged {
         layer: usize,
         before: *mut CGColorSpace,
     }
 
     thread_local! {
-        /// The layers tagged while the match is on. Main thread only.
+        /// The layers tagged while a colour space is asked for. Main thread only.
         static RETAGGED: RefCell<Vec<Retagged>> = const { RefCell::new(Vec::new()) };
     }
 
-    pub fn set_window_colour_matching(on: bool) -> usize {
+    pub fn set_window_space(space: super::WindowSpace) -> usize {
         // AppKit and its layer tree belong to the main thread.
         if objc2::MainThreadMarker::new().is_none() { return 0; }
         RETAGGED.with(|retagged| {
             let mut retagged = retagged.borrow_mut();
-            // Off with nothing to put back: the usual case, and no reason
-            // to walk the windows.
-            if !on && retagged.is_empty() { return 0; }
+            // As they are with nothing to put back: the usual case, and no
+            // reason to walk the windows.
+            if space == super::WindowSpace::AsIs && retagged.is_empty() { return 0; }
             unsafe {
                 let layers = window_metal_layers();
-                apply(&mut retagged, &layers, on)
+                apply(&mut retagged, &layers, space)
             }
         })
     }
@@ -471,31 +504,37 @@ mod platform {
         }
     }
 
-    /// On: every layer that is not sRGB becomes it, and what it carried is
-    /// kept in `retagged`. Off: the layers in `retagged` that still exist get
-    /// theirs back. Returns the number of layers written.
-    pub(super) unsafe fn apply(retagged: &mut Vec<Retagged>, layers: &[*mut AnyObject], on: bool) -> usize {
+    /// A colour space asked for: every layer that does not carry it is
+    /// given it, and what a layer carried before the first such write is
+    /// kept in `retagged`. As they are: the layers in `retagged` that still
+    /// exist get theirs back. Returns the number of layers written.
+    pub(super) unsafe fn apply(retagged: &mut Vec<Retagged>, layers: &[*mut AnyObject], space: super::WindowSpace) -> usize {
         let mut written = 0;
-        if on {
+        let name = match space {
+            super::WindowSpace::AsIs => None,
+            super::WindowSpace::Srgb => Some(kCGColorSpaceSRGB),
+            super::WindowSpace::DisplayP3 => Some(kCGColorSpaceDisplayP3),
+        };
+        if let Some(name) = name {
             // A layer that is gone needs nothing put back.
             retagged.retain(|r| {
                 let alive = layers.iter().any(|l| *l as usize == r.layer);
                 if !alive && !r.before.is_null() { CGColorSpaceRelease(r.before); }
                 alive
             });
-            let srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-            if srgb.is_null() { return 0; }
+            let wanted = CGColorSpaceCreateWithName(name);
+            if wanted.is_null() { return 0; }
             for &layer in layers {
                 let current: *mut CGColorSpace = msg_send![layer, colorspace];
-                if !current.is_null() && CFEqual(current.cast(), srgb.cast()) != 0 { continue; }
+                if !current.is_null() && CFEqual(current.cast(), wanted.cast()) != 0 { continue; }
                 if !retagged.iter().any(|r| r.layer == layer as usize) {
                     let before = if current.is_null() { current } else { CGColorSpaceRetain(current) };
                     retagged.push(Retagged { layer: layer as usize, before });
                 }
-                let _: () = msg_send![layer, setColorspace: srgb];
+                let _: () = msg_send![layer, setColorspace: wanted];
                 written += 1;
             }
-            CGColorSpaceRelease(srgb);
+            CGColorSpaceRelease(wanted);
         } else {
             for r in retagged.drain(..) {
                 if let Some(&layer) = layers.iter().find(|l| **l as usize == r.layer) {
@@ -514,7 +553,6 @@ mod platform {
 
         #[link(name = "CoreGraphics", kind = "framework")]
         extern "C" {
-            static kCGColorSpaceDisplayP3: *const c_void;
             fn CGColorSpaceCopyName(space: *mut CGColorSpace) -> *const c_void;
         }
         #[link(name = "CoreFoundation", kind = "framework")]
@@ -556,30 +594,51 @@ mod platform {
                 collect_metal_layers(root, 0, &mut layers);
                 assert_eq!(layers.len(), 3, "the three Metal layers, not the plain one");
 
+                use super::super::WindowSpace::{AsIs, DisplayP3, Srgb};
                 let mut retagged = Vec::new();
-                // Off before anything was on: nothing is touched.
-                assert_eq!(apply(&mut retagged, &layers, false), 0);
+                // As they are before anything was asked for: nothing is touched.
+                assert_eq!(apply(&mut retagged, &layers, AsIs), 0);
                 let none: *mut CGColorSpace = msg_send![bare, colorspace];
                 assert!(none.is_null());
 
-                // On: the two that are not sRGB are written, the third is not.
-                assert_eq!(apply(&mut retagged, &layers, true), 2);
+                // sRGB: the two that are not sRGB are written, the third is not.
+                assert_eq!(apply(&mut retagged, &layers, Srgb), 2);
                 for l in [bare, srgb_already, p3] {
                     assert!(named(l, kCGColorSpaceSRGB));
                 }
                 // A second pass finds them all sRGB and writes nothing.
-                assert_eq!(apply(&mut retagged, &layers, true), 0);
+                assert_eq!(apply(&mut retagged, &layers, Srgb), 0);
                 assert_eq!(retagged.len(), 2);
 
-                // Off: each gets back what it had, and the one that was sRGB
-                // on its own account stays sRGB.
-                assert_eq!(apply(&mut retagged, &layers, false), 2);
+                // As they are: each gets back what it had, and the one that
+                // was sRGB on its own account stays sRGB.
+                assert_eq!(apply(&mut retagged, &layers, AsIs), 2);
                 let none: *mut CGColorSpace = msg_send![bare, colorspace];
                 assert!(none.is_null(), "the bare layer carries nothing again");
                 assert!(named(p3, kCGColorSpaceDisplayP3), "the P3 layer is P3 again");
                 assert!(named(srgb_already, kCGColorSpaceSRGB), "never written, still sRGB");
                 assert!(retagged.is_empty());
-                assert_eq!(apply(&mut retagged, &layers, false), 0);
+                assert_eq!(apply(&mut retagged, &layers, AsIs), 0);
+
+                // Display P3, for an HDR proof: the two that are not P3 are
+                // written; then sRGB over it (the proof leaves the screen
+                // while the match is on); and as they are again each has
+                // what it had at the very first, not what came between.
+                assert_eq!(apply(&mut retagged, &layers, DisplayP3), 2);
+                for l in [bare, srgb_already, p3] {
+                    assert!(named(l, kCGColorSpaceDisplayP3));
+                }
+                assert_eq!(apply(&mut retagged, &layers, DisplayP3), 0);
+                assert_eq!(apply(&mut retagged, &layers, Srgb), 3);
+                for l in [bare, srgb_already, p3] {
+                    assert!(named(l, kCGColorSpaceSRGB));
+                }
+                assert_eq!(retagged.len(), 3);
+                assert_eq!(apply(&mut retagged, &layers, AsIs), 3);
+                let none: *mut CGColorSpace = msg_send![bare, colorspace];
+                assert!(none.is_null(), "the bare layer carries nothing again");
+                assert!(named(p3, kCGColorSpaceDisplayP3) && named(srgb_already, kCGColorSpaceSRGB));
+                assert!(retagged.is_empty());
             }
         }
     }
@@ -587,7 +646,7 @@ mod platform {
 
 #[cfg(not(target_os = "macos"))]
 mod platform {
-    pub fn set_window_colour_matching(_on: bool) -> usize { 0 }
+    pub fn set_window_space(_space: super::WindowSpace) -> usize { 0 }
 }
 
 #[cfg(test)]
