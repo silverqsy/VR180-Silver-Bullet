@@ -2180,8 +2180,10 @@ fn encode(x: vec3<f32>) -> vec3<f32> {
     return select(lg, toe, x <= vec3<f32>(u.toe.z));
 }
 ";
-    assert_eq!(LOG_DISPLAY_WGSL.matches(CURVE).count(), 1, "log_display.wgsl: its curve is not where the HLG variant replaces it");
-    LOG_DISPLAY_WGSL.replace(CURVE, LOG_DISPLAY_HLG_WGSL)
+    // (The anchor has bare line feeds, which a checkout that converts line endings does not: `unix_lines`.)
+    let kernel = unix_lines(LOG_DISPLAY_WGSL);
+    assert_eq!(kernel.matches(CURVE).count(), 1, "log_display.wgsl: its curve is not where the HLG variant replaces it");
+    kernel.replace(CURVE, &unix_lines(LOG_DISPLAY_HLG_WGSL))
 }
 
 const LOG_DISPLAY_CODED_WGSL: &str = include_str!("shaders/log_display_coded.wgsl");
@@ -2195,14 +2197,15 @@ const LOG_DISPLAY_CODED_WGSL: &str = include_str!("shaders/log_display_coded.wgs
 fn log_display_coded_wgsl(m: &crate::raw_color::M3) -> String {
     const TO_PICTURE: &str = "    let x = vec3<f32>(dot(u.to_picture_r.xyz, scene), dot(u.to_picture_g.xyz, scene), dot(u.to_picture_b.xyz, scene));\n";
     const MAIN: &str = "@compute @workgroup_size(8, 8, 1)\nfn main(";
-    assert_eq!(LOG_DISPLAY_WGSL.matches(TO_PICTURE).count(), 1, "log_display.wgsl: its matrix is not where the coded variant goes ahead of it");
-    assert_eq!(LOG_DISPLAY_WGSL.matches(MAIN).count(), 1, "log_display.wgsl: its entry point is not where the coded variant's functions go");
+    let kernel = unix_lines(LOG_DISPLAY_WGSL);
+    assert_eq!(kernel.matches(TO_PICTURE).count(), 1, "log_display.wgsl: its matrix is not where the coded variant goes ahead of it");
+    assert_eq!(kernel.matches(MAIN).count(), 1, "log_display.wgsl: its entry point is not where the coded variant's functions go");
     let row = |r: &[f64; 3]| format!("vec3<f32>({:?}, {:?}, {:?})", r[0] as f32, r[1] as f32, r[2] as f32);
-    let functions = LOG_DISPLAY_CODED_WGSL
+    let functions = unix_lines(LOG_DISPLAY_CODED_WGSL)
         .replace("ROW_OF_RED", &row(&m[0]))
         .replace("ROW_OF_GREEN", &row(&m[1]))
         .replace("ROW_OF_BLUE", &row(&m[2]));
-    LOG_DISPLAY_WGSL
+    kernel
         .replace(TO_PICTURE, "    let made = maker_light(scene);\n    let x = vec3<f32>(dot(u.to_picture_r.xyz, made), dot(u.to_picture_g.xyz, made), dot(u.to_picture_b.xyz, made));\n")
         .replace(MAIN, &format!("{functions}\n{MAIN}"))
 }
