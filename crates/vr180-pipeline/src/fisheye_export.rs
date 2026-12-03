@@ -3742,7 +3742,7 @@ impl EacFrame for crate::decode::ZeroCopyStreamPair {
         use crate::gpu::Lens;
         let cross = |lens: Lens| pipeline.nv12_to_eac_cross(
             &self.s0_y.texture, &self.s0_uv.texture,
-            &self.s4_y.texture, &self.s4_uv.texture, lens, job.dims);
+            &self.s4_y.texture, &self.s4_uv.texture, lens, job.dims, self.yuv_range);
         let (cross_a, cross_b) = (cross(Lens::A)?, cross(Lens::B)?);
         let ((rl, sl), (rr, sr)) = (job.left, job.right);
         if job.fisheye_out {
@@ -3759,7 +3759,7 @@ impl EacFrame for crate::decode::ZeroCopyStreamPair {
         let both = || -> Result<(wgpu::Texture, wgpu::Texture)> {
             let cross = |lens: Lens| pipeline.nv12_to_eac_cross_16(
                 &self.s0_y.texture, &self.s0_uv.texture,
-                &self.s4_y.texture, &self.s4_uv.texture, lens, job.dims);
+                &self.s4_y.texture, &self.s4_uv.texture, lens, job.dims, self.yuv_range);
             let (cross_a, cross_b) = (cross(Lens::A)?, cross(Lens::B)?);
             let ((rl, sl), (rr, sr)) = (job.left, job.right);
             if job.fisheye_out {

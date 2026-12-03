@@ -2497,6 +2497,16 @@ struct Nv12ToEacUniforms {
     _pad1: u32,
 }
 
+/// The plane kernel's block (`nv12_to_eac_cross.wgsl`): the cross geometry,
+/// which the RGBA kernel takes alone, and the planes' sample range.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct PlanesToEacUniforms {
+    geometry: Nv12ToEacUniforms,
+    /// See `yuv_range_constants`.
+    yuv_range: [f32; 4],
+}
+
 impl Nv12ToEacPipeline {
     fn create(device: &wgpu::Device) -> Self {
         Self::create_with_format(device, wgpu::TextureFormat::Rgba8Unorm)
@@ -3422,6 +3432,10 @@ impl Device {
     ///
     /// One dispatch per lens; both lenses share the same input
     /// stream textures (the `lens` parameter picks the tile layout).
+    ///
+    /// `yuv_range` turns the planes' codes into nominal luma and chroma:
+    /// [`yuv_range_constants`] for the planes' depth and the stream's range
+    /// tag. A GoPro `.360` is full range.
     pub fn nv12_to_eac_cross(
         &self,
         s0_y:  &wgpu::Texture,
@@ -3430,8 +3444,9 @@ impl Device {
         s4_uv: &wgpu::Texture,
         lens: Lens,
         dims: vr180_core::eac::Dims,
+        yuv_range: [f32; 4],
     ) -> Result<wgpu::Texture> {
-        self.nv12_to_eac_cross_with(s0_y, s0_uv, s4_y, s4_uv, lens, dims, false)
+        self.nv12_to_eac_cross_with(s0_y, s0_uv, s4_y, s4_uv, lens, dims, yuv_range, false)
     }
 
     /// 16-bit cross variant: P010's 10 bits survive into Rgba16Unorm
@@ -3444,8 +3459,9 @@ impl Device {
         s4_uv: &wgpu::Texture,
         lens: Lens,
         dims: vr180_core::eac::Dims,
+        yuv_range: [f32; 4],
     ) -> Result<wgpu::Texture> {
-        self.nv12_to_eac_cross_with(s0_y, s0_uv, s4_y, s4_uv, lens, dims, true)
+        self.nv12_to_eac_cross_with(s0_y, s0_uv, s4_y, s4_uv, lens, dims, yuv_range, true)
     }
 
     fn nv12_to_eac_cross_with(
@@ -3456,6 +3472,7 @@ impl Device {
         s4_uv: &wgpu::Texture,
         lens: Lens,
         dims: vr180_core::eac::Dims,
+        yuv_range: [f32; 4],
         sixteen: bool,
     ) -> Result<wgpu::Texture> {
         let cw = dims.cross_w();
@@ -3474,18 +3491,21 @@ impl Device {
             view_formats: &[],
         });
 
-        let uniforms = Nv12ToEacUniforms {
-            stream_w: dims.stream_w,
-            stream_h: dims.stream_h,
-            tile_w:   dims.tile_w(),
-            center_w: vr180_core::eac::CENTER_W,
-            cross_w:  cw,
-            lens:     match lens { Lens::A => 0, Lens::B => 1 },
-            _pad0: 0, _pad1: 0,
+        let uniforms = PlanesToEacUniforms {
+            geometry: Nv12ToEacUniforms {
+                stream_w: dims.stream_w,
+                stream_h: dims.stream_h,
+                tile_w:   dims.tile_w(),
+                center_w: vr180_core::eac::CENTER_W,
+                cross_w:  cw,
+                lens:     match lens { Lens::A => 0, Lens::B => 1 },
+                _pad0: 0, _pad1: 0,
+            },
+            yuv_range,
         };
         let uniform_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("nv12_to_eac_uniforms"),
-            size: std::mem::size_of::<Nv12ToEacUniforms>() as u64,
+            size: std::mem::size_of::<PlanesToEacUniforms>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -7603,9 +7623,9 @@ mod eac_assembly_regression {
         let (s0_y, s0_uv) = make_p010_planes(&dev, dims.stream_w, dims.stream_h, 1.0, 0.0, 0.0, "s0");
         let (s4_y, s4_uv) = make_p010_planes(&dev, dims.stream_w, dims.stream_h, 0.0, 0.0, 1.0, "s4");
 
-        let cross_a = dev.nv12_to_eac_cross(&s0_y, &s0_uv, &s4_y, &s4_uv, Lens::A, dims)
+        let cross_a = dev.nv12_to_eac_cross(&s0_y, &s0_uv, &s4_y, &s4_uv, Lens::A, dims, YUV_RANGE_P010_LIMITED)
             .expect("nv12_to_eac Lens A");
-        let cross_b = dev.nv12_to_eac_cross(&s0_y, &s0_uv, &s4_y, &s4_uv, Lens::B, dims)
+        let cross_b = dev.nv12_to_eac_cross(&s0_y, &s0_uv, &s4_y, &s4_uv, Lens::B, dims, YUV_RANGE_P010_LIMITED)
             .expect("nv12_to_eac Lens B");
 
         let a_buf = read_rgba8(&dev, &cross_a, cw, cw);
@@ -7621,6 +7641,55 @@ mod eac_assembly_regression {
         assert!(bb as i32 > br as i32 + 30,
             "Lens B CENTER should be bluish (from s4 via s4_rot); got R={br} B={bb}. \
              Regression: pre-fix WGSL shader returned Lens A formula for Lens B.");
+    }
+
+    /// The cross kernel expands the planes' codes by the range it is given:
+    /// the same codes are one picture as video range and another as full
+    /// range, each the exact Rec.709 conversion of that reading. (A GoPro
+    /// `.360` is full range: read as video range, as it was until
+    /// 2026-12-02, everything under code 64 is black and everything above
+    /// 940 white.)
+    #[test]
+    fn the_cross_kernel_expands_by_the_range_it_is_given() {
+        let dev = Device::new().expect("device");
+        if !dev.device.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM) {
+            eprintln!("skip: adapter lacks TEXTURE_FORMAT_16BIT_NORM");
+            return;
+        }
+        let dims = Dims::new(5952, 1920);
+        let cw = dims.cross_w();
+        // (Y, Cb, Cr) in 10-bit codes: a shadow under video black, a grey,
+        // a highlight above video white, two colours.
+        let colours = [(20u16, 512u16, 512u16), (512, 512, 512), (1000, 512, 512), (300, 600, 440), (700, 420, 650)];
+        let mut worst = [0.0f64; 2];
+        for (y, cb, cr) in colours {
+            // Ten bits in the top of sixteen, as a decoded surface holds them.
+            let plane = |label: &str| (
+                const_r16_texture(&dev.device, &dev.queue, dims.stream_w, dims.stream_h, y << 6, &format!("{label}_y")),
+                const_rg16_texture(&dev.device, &dev.queue, dims.stream_w / 2, dims.stream_h / 2, cb << 6, cr << 6, &format!("{label}_uv")),
+            );
+            let ((s0_y, s0_uv), (s4_y, s4_uv)) = (plane("s0"), plane("s4"));
+            for (i, full) in [false, true].into_iter().enumerate() {
+                let cross = dev.nv12_to_eac_cross_16(&s0_y, &s0_uv, &s4_y, &s4_uv, Lens::A, dims, yuv_range_constants(10, full))
+                    .expect("cross");
+                let bytes = dev.read_texture_rgba64(&cross, cw, cw).expect("readback");
+                let got: Vec<u16> = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+                let (yn, pb, pr) = if full {
+                    (y as f64 / 1023.0, (cb as f64 - 512.0) / 1023.0, (cr as f64 - 512.0) / 1023.0)
+                } else {
+                    ((y as f64 - 64.0) / 876.0, (cb as f64 - 512.0) / 896.0, (cr as f64 - 512.0) / 896.0)
+                };
+                let want = [yn + 1.5748 * pr, yn - 0.1873 * pb - 0.4681 * pr, yn + 1.8556 * pb];
+                // The middle of the centre face.
+                let o = ((cw / 2 * cw + cw / 2) * 4) as usize;
+                for ch in 0..3 {
+                    worst[i] = worst[i].max((got[o + ch] as f64 - want[ch].clamp(0.0, 1.0) * 65535.0).abs());
+                }
+            }
+        }
+        eprintln!("worst, of 65535: video range {:.1}, full range {:.1}", worst[0], worst[1]);
+        // The rounding to a 16-bit code, and single precision.
+        assert!(worst[0] <= 2.0 && worst[1] <= 2.0, "{worst:?}");
     }
 
     #[test]
@@ -7652,7 +7721,7 @@ mod eac_assembly_regression {
         let (s0_y, s0_uv) = make_p010_planes(&dev, dims.stream_w, dims.stream_h, 1.0, 0.0, 0.0, "s0");
         let (s4_y, s4_uv) = make_p010_planes(&dev, dims.stream_w, dims.stream_h, 0.0, 0.0, 1.0, "s4");
 
-        let cross_b = dev.nv12_to_eac_cross(&s0_y, &s0_uv, &s4_y, &s4_uv, Lens::B, dims)
+        let cross_b = dev.nv12_to_eac_cross(&s0_y, &s0_uv, &s4_y, &s4_uv, Lens::B, dims, YUV_RANGE_P010_LIMITED)
             .expect("nv12_to_eac Lens B");
         let buf = read_rgba8(&dev, &cross_b, cw, cw);
 

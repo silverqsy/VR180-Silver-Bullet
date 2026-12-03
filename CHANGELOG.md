@@ -241,6 +241,35 @@ by Auto align.
 - **Osmo 360.** The first generation's files are read as before, and its
   exports and previews are the same bytes.
 
+### GoPro `.360`: the whole range of the file
+
+A GoPro `.360` file says that its picture uses the full range of codes, 0
+to 1023, and it does. The app read it as video range, 64 to 940, on every
+path and on both platforms: everything the camera recorded under code 64
+came out black and everything above 940 white, and the picture between
+them was stretched by a sixth. On eight GP-Log clips of a MAX2 between 0
+and 30 % of a frame lies under 64 (a dark interior: 30 %) and up to 12 %
+above 940 (a bright sky).
+
+- **Now.** The file's own range is taken, by the preview and by every
+  export, hardware and software, 8 and 10 bits, ProRes. Shadows that were
+  black hold their detail, highlights keep what the camera recorded up to
+  its own clipping, and the built-in GP-Log LUT gets the codes it was made
+  for.
+- **Checked.** A file of flat colours with known codes, made in the shape
+  of a GoPro recording, comes out of the preview and of each of the five
+  export paths at the exact values of the full-range reading (within half
+  a code at 10 bits on the 10-bit hardware paths, within 1.3 codes of 8
+  bits on the paths that pass through 8 bits), where it came out at the
+  exact values of the video-range reading before. On a dark clip a fifth of the picture was pure black
+  before and 0.02 % of it is now.
+- **Clips graded before.** Every GoPro clip is a little lower in contrast
+  and brighter in the shadows than it was. A grade made for the old
+  picture (lifted shadows, lowered highlights) wants looking at again.
+- **Other cameras.** Their files say video range and are read as before:
+  the same bytes.
+- **Windows.** The same change is in the Windows paths.
+
 ### Joined files: enhanced frames in every clip or in none
 
 - **All of the clips, or none.** A file joined from several clips reads a

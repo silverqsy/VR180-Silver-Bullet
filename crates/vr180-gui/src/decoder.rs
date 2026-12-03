@@ -4370,10 +4370,10 @@ fn run_zero_copy(
         if need_cross {
             let a = pipeline.nv12_to_eac_cross(
                 &pair.s0_y.texture, &pair.s0_uv.texture,
-                &pair.s4_y.texture, &pair.s4_uv.texture, Lens::A, dims)?;
+                &pair.s4_y.texture, &pair.s4_uv.texture, Lens::A, dims, pair.yuv_range)?;
             let b = pipeline.nv12_to_eac_cross(
                 &pair.s0_y.texture, &pair.s0_uv.texture,
-                &pair.s4_y.texture, &pair.s4_uv.texture, Lens::B, dims)?;
+                &pair.s4_y.texture, &pair.s4_uv.texture, Lens::B, dims, pair.yuv_range)?;
             cached_cross = Some((absolute_frame_idx, a, b));
         }
         let (_, cross_a, cross_b) = cached_cross.as_ref().unwrap();

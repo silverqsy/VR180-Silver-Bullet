@@ -386,6 +386,8 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
    limited-expanded everywhere. Do NOT “fix” one side alone: whether GoPro's
    `pc` tag is truthful (a known GoPro quirk) needs a deliberate cross-platform
    decision with both boxes comparing against a reference.
+   **DECIDED 2026-12-02 (item 72): the tag is truthful and every path of a
+   `.360` takes it, on both platforms, from one function.**
 
 15. **Automatic per-frame eye-exposure matching for the X6 (2026-09-27) —
    SHARED code, on `main`, unreleased.** Why: the X6's two sensors auto-expose
@@ -7631,6 +7633,74 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       gate). (5) Offsets found for a 360 II clip under the old reading
       stay as they are: they belong to another picture, and the clip
       wants aligning again.
+
+72. **A GoPro `.360` at the range its file states: full range (2026-12-02,
+    Mac; on `main` after 2.6.1 was prepared; the Windows arm EDITED BLIND).**
+    Item 14 left a question for both platforms: a `.360` is tagged `pc` on
+    both EAC tracks and every path expanded it as video range. Item 70
+    found the tag true on one clip; the user, told that every GoPro
+    picture would change, had it changed.
+    - **The tag is true.** Eight GP-Log clips of a MAX2 (every `.360` at
+      hand: there is no first-generation MAX file and no MAX2 file of
+      another colour profile here), three frames each, the decoder's own
+      planes: luma runs from code 0 to 1023 in a smooth distribution; 0 to
+      32 % of a frame under 64 (a dark interior: 30 to 32 %), 0 to 12 %
+      above 940 (a bright sky). As video range that is black and white.
+    - **One question, every path.** `decode::stream_full_range(stream)`
+      (`color_range` = JPEG). The software decode: `eac_rgb_converter` /
+      `repack_to_rgb8` take it (`StreamPairIter`,
+      `extract_first_stream_pair_with`; Auto align, the clip statistics,
+      the portable exports and Windows's portable path decode through
+      them). The Mac's zero-copy decode: `ZeroCopyStreamPairIter` turns it
+      into `yuv_range_constants(10, full)`, a `ZeroCopyStreamPair` carries
+      that (`yuv_range`, also out of the noise filter: its output buffers
+      take the source's pixel format), and `nv12_to_eac_cross[_16]` takes
+      it as a uniform (`PlanesToEacUniforms`: the cross geometry the RGBA
+      kernel takes alone, plus the range) where the kernel had the
+      video-range numbers written in. VideoToolbox hands a full-range
+      stream's codes back untouched (`xf20`).
+    - **WINDOWS, not compiled.** `D3d11SharedStreamPairIter` gained
+      `full_range` (asked of the same function at construction, as
+      `D3d11SharedSbsIter` reads its own) and passes it to
+      `share_eye_converted` for both streams where it passed `false`:
+      four places, `win_touched.py` lists them. The converter already
+      takes the argument (item 14). OWED there: a compile; the flat file
+      below through the zero-copy arm and through the portable one
+      (`VR180_EXPORT_FORCE_CPU`), which must both give the full-range
+      values; then its `.360` baselines, which all change.
+    - **Checked (Mac).** Unit: the software conversion at both ranges
+      (8 and 10 bits, whatever the frame is tagged: within half an 8-bit
+      code of the exact Rec.709 value), the cross kernel at both ranges
+      (0.5 of 65535). End to end: a file in the shape of a GoPro recording
+      (two lossless HEVC Main 10 tracks of 5952 x 1920 tagged `pc`, one
+      flat colour a frame with known codes; a real clip's telemetry track
+      and its tail from the camera record on, without which the app does
+      not open it: the lens geometry block is read from the tail). The
+      preview's picture and each export's, against the exact Rec.709
+      conversion of the codes read both ways, worst over eight colours:
+
+      | path | before: from video range / from full range | after |
+      |---|---|---|
+      | preview, zero-copy (8-bit codes) | 0.46 / 20.7 | 21.0 / 0.46 |
+      | export, hardware 10-bit (10-bit codes) | 0.42 / 71.1 | 71.0 / 0.43 |
+      | export, hardware 8-bit | 4.00 / 67.1 | 76.0 / 4.93 |
+      | export, software 10-bit | 1.00 / 71.1 | 72.0 / 1.57 |
+      | export, software 8-bit | 2.92 / 71.1 | 72.0 / 2.96 |
+      | export, ProRes | not run | 71.0 / 0.43 |
+
+      (The three paths that pass through 8 bits are within that rounding.)
+      A dark real clip in the preview: 19.4 % of the picture at pure black
+      before, 0.02 % after.
+    - **Stored lists.** Every line of a `.360` changes and no other: of
+      the seven lists of `land_verify.sh` 38 lines (`eac_cases` 8,
+      `wave_cases` 3, `preview_eac_cases` 21, `preview_wave_cases` 6), the
+      other 196 the stored ones.
+    - **Not done.** An 8-bit GoPro file (the first-generation MAX): the
+      zero-copy path wraps 10-bit planes only, as before, and there is no
+      such file here to say what it is tagged. The legacy CLI crate still
+      calls the kernel the old way (it has not compiled for a long time).
+      Nobody has looked at a GoPro clip in the window since: the running
+      app is the build from before.
 
 27. **2.5.5 release (2026-11-07, Mac) — PUBLISHED: tag `v2.5.5` @ `90f11b7`
    (`gh release edit v2.5.5 --draft=false --latest`; assets = DMG + mac app

@@ -5,7 +5,7 @@
 // `wgpu::Texture`s (Phase 0.6.5 substrate).
 //
 // GoPro Max records HEVC Main10 (10-bit) so VideoToolbox produces
-// `kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange` IOSurfaces:
+// 10-bit biplanar IOSurfaces (`xf20`, full range, for a stream tagged so):
 //   Plane 0 = Y, uint16 per pixel (10 bits in upper 10 of 16) → R16Unorm
 //   Plane 1 = CbCr interleaved, 2× uint16 per chroma-pair → Rg16Unorm
 //
@@ -53,24 +53,26 @@ struct Uniforms {
     cross_w:   u32,
     lens:      u32,    // 0 = Lens A, 1 = Lens B
     _pad0: u32, _pad1: u32,
+    // (y_scale, y_off, c_scale, c_off): the planes' sample range expansion,
+    // `yuv_range_constants` in gpu.rs.
+    yuv_range: vec4<f32>,
 }
 @group(0) @binding(6) var<uniform> uni: Uniforms;
 
-// BT.709 limited-range YUV → RGB for **P010** 10-bit content.
+// BT.709 YUV → RGB for **P010** 10-bit content.
 //
 // P010 stores each 10-bit Y / UV value in the UPPER 10 bits of a u16
 // (low 6 bits zero). When sampled as R16Unorm / Rg16Unorm, wgpu hands
 // us `s ∈ [0, 1]` mapping from u16 [0, 65535]. To recover the 10-bit
-// value: `t10 = s * 65535 / 64`. Then BT.709 limited-range expansion
-// is `(t10 - 64) / 876` for Y and `(t10 - 512) / 896` for UV.
-// Pre-fused into one mul-add per channel:
-//   y_l = s * (65535 / 56064) - (64 / 876)
-//   u_l = s * (65535 / 57344) - (512 / 896)
-//   v_l = same scale as u_l
+// value: `t10 = s * 65535 / 64`. A video-range stream then expands as
+// `(t10 - 64) / 876` for Y and `(t10 - 512) / 896` for UV, a full-range
+// one (a GoPro `.360` is tagged so, and is) as `t10 / 1023` and
+// `(t10 - 512) / 1023`. Which of the two is the stream's own tag, and
+// the mul-add of each arrives in `uni.yuv_range`.
 fn yuv_to_rgb_bt709_p010(y: f32, u: f32, v: f32) -> vec3<f32> {
-    let y_l = y * (65535.0 / 56064.0) - (64.0 / 876.0);
-    let u_l = u * (65535.0 / 57344.0) - (512.0 / 896.0);
-    let v_l = v * (65535.0 / 57344.0) - (512.0 / 896.0);
+    let y_l = y * uni.yuv_range.x + uni.yuv_range.y;
+    let u_l = u * uni.yuv_range.z + uni.yuv_range.w;
+    let v_l = v * uni.yuv_range.z + uni.yuv_range.w;
     let r = y_l + 1.5748 * v_l;
     let g = y_l - 0.1873 * u_l - 0.4681 * v_l;
     let b = y_l + 1.8556 * u_l;

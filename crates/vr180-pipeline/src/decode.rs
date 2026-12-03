@@ -1230,6 +1230,7 @@ pub fn extract_first_stream_pair_with(path: &Path, hw: HwDecode) -> Result<Strea
     // pixel format (which differs depending on hwaccel: NV12/P010 after
     // VT transfer, yuv420p/p010le from sw decode).
     let mut scalers: Vec<Option<crate::swscale::YuvToRgb>> = vec![None, None];
+    let full_range = stream_full_range(&ictx.stream(video_indices[0]).unwrap());
 
     let mut frames: [Option<Vec<u8>>; 2] = [None, None];
     'outer: for (stream, packet) in ictx.packets() {
@@ -1256,7 +1257,7 @@ pub fn extract_first_stream_pair_with(path: &Path, hw: HwDecode) -> Result<Strea
             let scaler = match &mut scalers[pos] {
                 Some(s) => s,
                 None => {
-                    scalers[pos] = Some(eac_rgb_converter(frame_ref)?);
+                    scalers[pos] = Some(eac_rgb_converter(frame_ref, full_range)?);
                     scalers[pos].as_mut().unwrap()
                 }
             };
@@ -1321,6 +1322,10 @@ pub struct ZeroCopyStreamPairIter {
     /// `time_offset/dt + n`) is off by up to a GOP after every scrub —
     /// the stabilization fights the content and the preview shakes.
     skip_until_s: Option<f64>,
+    /// The expansion of the planes' codes: `yuv_range_constants` for ten
+    /// bits and the streams' range tag ([`stream_full_range`]).
+    /// VideoToolbox hands a full-range stream's codes back as they are.
+    yuv_range: [f32; 4],
 }
 
 /// One zero-copy NV12 plane tuple — two `IOSurfacePlaneTexture`s
@@ -1333,6 +1338,9 @@ pub struct ZeroCopyStreamPair {
     pub s4_y:  crate::interop_macos::IOSurfacePlaneTexture,
     pub s4_uv: crate::interop_macos::IOSurfacePlaneTexture,
     pub dims:  vr180_core::eac::Dims,
+    /// What turns the planes' codes into nominal luma and chroma
+    /// (`gpu::yuv_range_constants`): the cross kernel takes it.
+    pub yuv_range: [f32; 4],
 }
 
 #[cfg(target_os = "macos")]
@@ -1389,13 +1397,17 @@ impl ZeroCopyStreamPairIter {
         } else {
             1.0 / 30.0
         };
+        let yuv_range = crate::gpu::yuv_range_constants(10, stream_full_range(&s0));
         Ok(Self {
             ictx, video_indices, decoders, dims, frame_limit,
-            frames_yielded: 0, tb0_s, dt_s, skip_until_s: None,
+            frames_yielded: 0, tb0_s, dt_s, skip_until_s: None, yuv_range,
         })
     }
 
     pub fn dims(&self) -> vr180_core::eac::Dims { self.dims }
+
+    /// The expansion of this file's planes (see [`ZeroCopyStreamPair::yuv_range`]).
+    pub fn yuv_range(&self) -> [f32; 4] { self.yuv_range }
 
     /// PRECISE seek: the next `next_pair` call returns the frame AT
     /// `target_s` (±½ frame). Internally:
@@ -1580,7 +1592,7 @@ impl ZeroCopyStreamPairIter {
         )?;
         drop(desc4);
 
-        Ok(Some(ZeroCopyStreamPair { s0_y, s0_uv, s4_y, s4_uv, dims: self.dims }))
+        Ok(Some(ZeroCopyStreamPair { s0_y, s0_uv, s4_y, s4_uv, dims: self.dims, yuv_range: self.yuv_range }))
     }
 }
 
@@ -1624,6 +1636,9 @@ impl SegmentedZeroCopyPairIter {
     }
 
     pub fn dims(&self) -> vr180_core::eac::Dims { self.cur.dims() }
+
+    /// The expansion of the planes of the segment being read.
+    pub fn yuv_range(&self) -> [f32; 4] { self.cur.yuv_range() }
 
     /// Total clip duration across all segments (seconds).
     pub fn total_duration_s(&self) -> f64 { self.total_dur_s }
@@ -1682,6 +1697,7 @@ fn eac_epb_to_pair(
     s0: crate::interop_macos::EncodePixelBufferP010,
     s4: crate::interop_macos::EncodePixelBufferP010,
     dims: vr180_core::eac::Dims,
+    yuv_range: [f32; 4],
 ) -> ZeroCopyStreamPair {
     use crate::interop_macos::{EncodePixelBufferP010, IOSurfacePlaneTexture};
     fn split(epb: EncodePixelBufferP010) -> (IOSurfacePlaneTexture, IOSurfacePlaneTexture) {
@@ -1704,7 +1720,7 @@ fn eac_epb_to_pair(
     }
     let (s0_y, s0_uv) = split(s0);
     let (s4_y, s4_uv) = split(s4);
-    ZeroCopyStreamPair { s0_y, s0_uv, s4_y, s4_uv, dims }
+    ZeroCopyStreamPair { s0_y, s0_uv, s4_y, s4_uv, dims, yuv_range }
 }
 
 /// Wraps [`SegmentedZeroCopyPairIter`] and denoises the s0/s4 P010 streams on
@@ -1769,16 +1785,22 @@ impl DenoisingZeroCopyEacIter {
                     let s4_outs = self.s4.push(device, s4_src.as_raw())?;
                     drop(s0_src);
                     drop(s4_src);
+                    // The noise filter writes the range it was given: its
+                    // output buffers take the source's format.
+                    let range = self.inner.yuv_range();
                     for (a, b) in s0_outs.into_iter().zip(s4_outs.into_iter()) {
-                        self.ready.push_back(eac_epb_to_pair(a, b, self.dims));
+                        self.ready.push_back(eac_epb_to_pair(a, b, self.dims, range));
                     }
                 }
                 None => {
                     self.inner_done = true;
                     let s0_outs = self.s0.finish(device)?;
                     let s4_outs = self.s4.finish(device)?;
+                    // The noise filter writes the range it was given: its
+                    // output buffers take the source's format.
+                    let range = self.inner.yuv_range();
                     for (a, b) in s0_outs.into_iter().zip(s4_outs.into_iter()) {
-                        self.ready.push_back(eac_epb_to_pair(a, b, self.dims));
+                        self.ready.push_back(eac_epb_to_pair(a, b, self.dims, range));
                     }
                 }
             }
@@ -2269,6 +2291,8 @@ pub struct StreamPairIter {
     dt_s: f64,
     /// Precise-seek state — see `ZeroCopyStreamPairIter::skip_until_s`.
     skip_until_s: Option<f64>,
+    /// The streams' range tag ([`stream_full_range`]).
+    full_range: bool,
 }
 
 impl StreamPairIter {
@@ -2363,6 +2387,7 @@ impl StreamPairIter {
         } else {
             1.0 / 30.0
         };
+        let full_range = stream_full_range(&ictx.stream(video_indices[0]).unwrap());
         Ok(Self {
             ictx, video_indices, decoders,
             scalers: vec![None, None],
@@ -2370,6 +2395,7 @@ impl StreamPairIter {
             frame_limit,
             frames_yielded: 0,
             tbs, dt_s, skip_until_s: None,
+            full_range,
         })
     }
 
@@ -2430,7 +2456,7 @@ impl StreamPairIter {
                         } else {
                             repack_to_rgb8(
                                 &mut decoded, &mut sw_storage,
-                                self.hw_active[pos], &mut self.scalers[pos],
+                                self.hw_active[pos], &mut self.scalers[pos], self.full_range,
                             )?
                         });
                 }
@@ -2469,7 +2495,7 @@ impl StreamPairIter {
                             } else {
                                 repack_to_rgb8(
                                     &mut decoded, &mut sw_storage,
-                                    self.hw_active[pos], &mut self.scalers[pos],
+                                    self.hw_active[pos], &mut self.scalers[pos], self.full_range,
                                 )?
                             });
                     }
@@ -2563,19 +2589,31 @@ impl SegmentedStreamPairIter {
 /// colour comes out off, and whatever grades the picture after that works
 /// on the wrong RGB.
 ///
-/// The RANGE is video range whatever the file says. GoPro tags both EAC
-/// tracks `pc` (full range) and no path of this app honours that: the GPU
-/// arms expand them as video range on both platforms, and so did this
-/// conversion (swscale reads the range off the pixel format, not the tag).
-/// Whether the tag is truthful is a decision for both platforms at once
-/// (see CLAUDE.md); until it is taken, this side must not move alone.
-fn eac_rgb_converter(frame: &ffmpeg_next::frame::Video) -> Result<crate::swscale::YuvToRgb> {
+/// The RANGE is the one the stream is tagged with ([`stream_full_range`]),
+/// as on every other path of a `.360`: the GPU arms of both platforms take
+/// the same tag. (swscale by itself reads the range off the pixel format,
+/// not the tag, and so expands a full-range stream as video range.)
+fn eac_rgb_converter(frame: &ffmpeg_next::frame::Video, full_range: bool) -> Result<crate::swscale::YuvToRgb> {
     crate::swscale::YuvToRgb::new(
         frame.format(), frame.width(), frame.height(),
         ffmpeg_next::format::Pixel::RGB24, frame.width(), frame.height(),
         ffmpeg_next::software::scaling::Flags::BILINEAR,
-        false, false,
+        full_range, false,
     )
+}
+
+/// Whether a stream says its codes are full range (`color_range` = JPEG, the
+/// `pc` of ffprobe). A GoPro `.360` says so on both of its EAC tracks, and
+/// the tag is true: a MAX2 clip's luma runs from code 0 to code 1023 (on
+/// eight GP-Log clips up to 30 % of a dark frame lies under code 64 and up to
+/// 12 % of a bright one above 940). Until 2026-12-02 no path of the app
+/// honoured it: every `.360` was expanded as video range, its shadows under
+/// 64 black and its highlights above 940 white. Every path of a `.360` asks
+/// here, on both platforms, so that none can move alone.
+pub(crate) fn stream_full_range(stream: &ffmpeg_next::format::stream::Stream) -> bool {
+    // SAFETY: read-only access to a POD field of AVCodecParameters.
+    let range = unsafe { (*stream.parameters().as_ptr()).color_range };
+    range == ffmpeg_next::ffi::AVColorRange::AVCOL_RANGE_JPEG
 }
 
 /// Shared frame → packed-RGB8 conversion used by both single-frame and
@@ -2585,6 +2623,7 @@ fn repack_to_rgb8(
     sw_storage: &mut ffmpeg_next::frame::Video,
     hw_active: bool,
     scaler: &mut Option<crate::swscale::YuvToRgb>,
+    full_range: bool,
 ) -> Result<Vec<u8>> {
     // HW-decoded surfaces (VideoToolbox on macOS, D3D11/NVDEC on Windows)
     // live in GPU memory — download to host before swscale. The downloaded
@@ -2603,7 +2642,7 @@ fn repack_to_rgb8(
     let s = match scaler {
         Some(s) => s,
         None => {
-            *scaler = Some(eac_rgb_converter(frame_ref)?);
+            *scaler = Some(eac_rgb_converter(frame_ref, full_range)?);
             scaler.as_mut().unwrap()
         }
     };
@@ -2724,44 +2763,56 @@ mod source_matrix_tests {
         f
     }
 
-    /// R'G'B' (0..1) of a video-range Y'CbCr triple under the luma weights
-    /// `kr`, `kb`; `k` = 1 for 8-bit codes, 4 for 10-bit.
-    fn rgb_of(y: f64, cb: f64, cr: f64, k: f64, kr: f64, kb: f64) -> [f64; 3] {
-        let (yn, pb, pr) = ((y - 16.0 * k) / (219.0 * k), (cb - 128.0 * k) / (224.0 * k), (cr - 128.0 * k) / (224.0 * k));
+    /// R'G'B' (0..1) of a Y'CbCr triple under the luma weights `kr`, `kb`,
+    /// its codes read as video range or as full range; `wide` = 10-bit
+    /// codes.
+    fn rgb_of(y: f64, cb: f64, cr: f64, wide: bool, full: bool, kr: f64, kb: f64) -> [f64; 3] {
+        let k = if wide { 4.0 } else { 1.0 };
+        let (yn, pb, pr) = if full {
+            let top = if wide { 1023.0 } else { 255.0 };
+            (y / top, (cb - 128.0 * k) / top, (cr - 128.0 * k) / top)
+        } else {
+            ((y - 16.0 * k) / (219.0 * k), (cb - 128.0 * k) / (224.0 * k), (cr - 128.0 * k) / (224.0 * k))
+        };
         let r = yn + 2.0 * (1.0 - kr) * pr;
         let b = yn + 2.0 * (1.0 - kb) * pb;
         [r, (yn - kr * r - kb * b) / (1.0 - kr - kb), b]
     }
 
-    /// The `.360` software decode is Rec.709 at video range, whatever the
-    /// frame is tagged: not swscale's BT.601 default, and not the full
-    /// range GoPro's files claim (which no path of the app honours).
+    /// The `.360` software decode is Rec.709 at the range it is told (the
+    /// stream's tag, `stream_full_range`), whatever the frame itself is
+    /// tagged: not swscale's BT.601 default, and not the video range
+    /// swscale reads off the pixel format.
     #[test]
-    fn the_software_decode_is_rec709_at_video_range() {
+    fn the_software_decode_is_rec709_at_the_range_it_is_told() {
         init();
         use ffmpeg_next::ffi::{AVColorRange::*, AVColorSpace::*};
-        // (Y, Cb, Cr) in 8-bit codes: a red, a green, a grey, a sky blue.
-        let colours = [(90u16, 100u16, 200u16), (150, 70, 60), (126, 128, 128), (200, 150, 110)];
-        for (space, range) in [(AVCOL_SPC_BT709, AVCOL_RANGE_MPEG), (AVCOL_SPC_UNSPECIFIED, AVCOL_RANGE_UNSPECIFIED), (AVCOL_SPC_BT709, AVCOL_RANGE_JPEG)] {
-            for wide in [false, true] {
-                let k = if wide { 4 } else { 1 };
-                let mut worst = 0.0f64;
-                for (y, cb, cr) in colours {
-                    let mut frame = flat(wide, y * k, cb * k, cr * k, space, range);
-                    let mut storage = ffmpeg_next::frame::Video::empty();
-                    let rgb = repack_to_rgb8(&mut frame, &mut storage, false, &mut None).expect("convert");
-                    let want = rgb_of((y * k) as f64, (cb * k) as f64, (cr * k) as f64, k as f64, 0.2126, 0.0722);
-                    // The middle pixel.
-                    let o = (8 * 16 + 8) * 3;
-                    for ch in 0..3 {
-                        worst = worst.max((rgb[o + ch] as f64 - want[ch].clamp(0.0, 1.0) * 255.0).abs());
+        // (Y, Cb, Cr) in 8-bit codes: a red, a green, a grey, a sky blue,
+        // a shadow under video black, a highlight above video white.
+        let colours = [(90u16, 100u16, 200u16), (150, 70, 60), (126, 128, 128), (200, 150, 110), (6, 128, 128), (245, 128, 128)];
+        for full in [false, true] {
+            for (space, range) in [(AVCOL_SPC_BT709, AVCOL_RANGE_MPEG), (AVCOL_SPC_UNSPECIFIED, AVCOL_RANGE_UNSPECIFIED), (AVCOL_SPC_BT709, AVCOL_RANGE_JPEG)] {
+                for wide in [false, true] {
+                    let k = if wide { 4 } else { 1 };
+                    let mut worst = 0.0f64;
+                    for (y, cb, cr) in colours {
+                        let mut frame = flat(wide, y * k, cb * k, cr * k, space, range);
+                        let mut storage = ffmpeg_next::frame::Video::empty();
+                        let rgb = repack_to_rgb8(&mut frame, &mut storage, false, &mut None, full).expect("convert");
+                        let want = rgb_of((y * k) as f64, (cb * k) as f64, (cr * k) as f64, wide, full, 0.2126, 0.0722);
+                        // The middle pixel.
+                        let o = (8 * 16 + 8) * 3;
+                        for ch in 0..3 {
+                            worst = worst.max((rgb[o + ch] as f64 - want[ch].clamp(0.0, 1.0) * 255.0).abs());
+                        }
                     }
+                    eprintln!("read as {} range; frame tagged {space:?} {range:?}, {} bit: worst {worst:.2} of an 8-bit code",
+                        if full { "full" } else { "video" }, if wide { 10 } else { 8 });
+                    // The rounding to a whole code. (The wrong matrix is 10 to 20
+                    // codes off on these colours, the other range 16 at black, and
+                    // swscale's fast converters 2 dark everywhere.)
+                    assert!(worst <= 0.6, "full {full}, {space:?} {range:?}: {worst:.2} codes from Rec.709");
                 }
-                eprintln!("{space:?} {range:?}, {} bit: worst {worst:.2} of an 8-bit code", if wide { 10 } else { 8 });
-                // The rounding to a whole code. (The wrong matrix is 10 to 20
-                // codes off on these colours, the other range 16 at black, and
-                // swscale's fast converters 2 dark everywhere.)
-                assert!(worst <= 0.6, "{space:?} {range:?}: {worst:.2} codes from Rec.709 at video range");
             }
         }
     }

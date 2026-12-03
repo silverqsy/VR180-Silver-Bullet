@@ -2900,6 +2900,10 @@ pub struct D3d11SharedStreamPairIter {
     /// to a GOP after every scrub and the stabilization visibly fights the
     /// content (the preview shakes).
     skip_until_s: Option<f64>,
+    /// The streams' range tag (`decode::stream_full_range`): selects the
+    /// converter's expansion constants, as in `D3d11SharedSbsIter`. A GoPro
+    /// `.360` is tagged full range, and is.
+    full_range: bool,
 }
 
 #[cfg(target_os = "windows")]
@@ -2962,6 +2966,9 @@ impl D3d11SharedStreamPairIter {
             )));
         }
         let s0_stream = ictx.stream(video_indices[0]).unwrap();
+        // The same question the portable `StreamPairIter` and the macOS
+        // iterator ask, so that the arms cannot differ in range.
+        let full_range = crate::decode::stream_full_range(&s0_stream);
         let time_base = s0_stream.time_base();
         let time_base_s = time_base.numerator() as f64 / time_base.denominator().max(1) as f64;
         let fr = s0_stream.avg_frame_rate();
@@ -2982,6 +2989,7 @@ impl D3d11SharedStreamPairIter {
             time_base_s,
             dt_s,
             skip_until_s: None,
+            full_range,
         })
     }
 
@@ -3081,12 +3089,13 @@ impl D3d11SharedStreamPairIter {
             // NATIVE res (D3D11-side BT.709 YCbCr→RGB, no downscale), then NT
             // share. After this the source frames can drop.
             let (nw, nh) = (self.dims.stream_w, self.dims.stream_h);
+            let full_range = self.full_range;
             let s0 = unsafe {
-                crate::interop_windows::share_eye_converted(&f0, &mut self.converters[0], nw, nh, false, false)
+                crate::interop_windows::share_eye_converted(&f0, &mut self.converters[0], nw, nh, full_range, false)
             }
             .ok_or_else(|| Error::Ffmpeg("zero-copy EAC: convert s0 failed".into()))?;
             let s4 = unsafe {
-                crate::interop_windows::share_eye_converted(&f4, &mut self.converters[1], nw, nh, false, false)
+                crate::interop_windows::share_eye_converted(&f4, &mut self.converters[1], nw, nh, full_range, false)
             }
             .ok_or_else(|| Error::Ffmpeg("zero-copy EAC: convert s4 failed".into()))?;
             // Both stream converts were submitted on their own d3d11va devices
