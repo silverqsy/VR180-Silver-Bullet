@@ -7524,6 +7524,114 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       callers still open their encoders by the old names. Not compiled
       there.
 
+71. **DJI Osmo 360 II: which lens entries, and which stream each belongs
+    to (2026-12-02, Mac; on `main` after 2.6.1 was prepared).** A user's
+    Osmo 360 II clips could not be aligned, by hand or by Auto align. Two
+    readings were wrong, both in `dji_osv::parse_video_meta`.
+    - **Which entries.** The calibration container of a 360 II file
+      (`[2.5]`) holds a lens in six entries: 1 / 2, 3 / 4 and 11 / 12 (5 to
+      10 and 13 to 24 are empty). Odd entries are the lens the file calls
+      backward (f12 = ±180°), even ones the forward lens (f12 near 0°). The
+      app read 1 / 2. DJI Studio's dewarp loads 3 / 4: the lens values
+      captured at run time on 2026-08-16 (`computeMeshData`) are those two
+      entries bit for bit. The notes of that day read the difference from
+      1 / 2 as a temperature term; a temperature term scales the focal
+      length alone, and the captured distortion coefficients differ from
+      entries 1 / 2 as well. 3 / 4 carry what 1 / 2 do not: a flag (f29 =
+      1) and, in f26, a rotation that is not the identity (what it turns
+      was not worked out). On the user's unit
+      entries 1 and 3 are 1.0 % apart in focal length (0.5 % on the unit
+      the support was written with), entries 2 and 4 0.13 %.
+    - **Which stream.** The 360 II writes its streams in the other order
+      than the 360: stream 0 is the FORWARD lens. The eyes have been
+      swapped for that since 2.5.0 (`osv_is_osmo_ii`); the lens data was
+      not, so each eye was rendered from the other lens's entry. The
+      capture of 2026-08-16 showed which entry DJI Studio gives to which
+      sensor, the same on both generations; it did not show which video
+      track is which sensor, and that day's test on pictures left the two
+      orders at the same residual. The test below separates them.
+    - **Measured.** Points matched between the two streams of one instant
+      (SIFT; on sky, where SIFT finds nothing, a grid followed by
+      Lucas-Kanade and kept where it returns to within 0.25 px), each
+      turned into a ray by an entry. Then (a) on far points the best
+      rotation between the lenses, 3 unknowns, and (b) on all points the
+      best rotation and baseline direction, 5 unknowns, the distance
+      across the epipolar line; each again with the focal length of stream
+      1's lens free. With the right lens data the remainder is the
+      matching's own and the free scale is 1. Source pixels of a 3840
+      frame, (a) median / (b) 90th percentile, entries given to stream 0
+      and stream 1:
+
+      | entries | user's unit, open sky | same unit, a garden | the August unit |
+      |---|---|---|---|
+      | 1, 2 (read until now) | 4.55 / 2.25 | 2.08 / 2.34 | 5.72 / 5.31 |
+      | 3, 4 | 1.48 / 1.12 | 0.90 / 1.21 | 5.70 / 5.11 |
+      | 2, 1 | 3.22 / 1.87 | 1.47 / 1.45 | 1.38 / 2.32 |
+      | 4, 3 (read now) | 0.91 / 0.70 | 0.62 / 0.84 | 1.31 / 2.14 |
+      | 12, 11 | 1.66 / 1.30 | 1.01 / 1.69 | 1.12 / 1.35 |
+
+      The free scale with 4, 3: 0.9991 to 1.0000 on the user's unit (two
+      clips, far points and all points: 2343 far points of 15 265 and
+      2385 of 13 156), 0.9970 to 0.9974 on the August unit, where 12, 11
+      gives 0.9996 to 0.9997: that unit's pair 3 / 4 is a quarter of a
+      percent off between its lenses. Left at 3 / 4: it is
+      the pair the maker's software reads, and the better one on the unit
+      that could not be aligned. What the old reading did to the user's
+      unit, entry against entry: the centre of each eye 4 px to the side
+      (the other lens's principal point), and stream 0 larger by 4 px at
+      30° from the axis, 9 px at 60°, 5 px at 90°.
+    - **The first generation is not touched.** Its entries are read as
+      before (1 to `lens_a`, 2 to `lens_b`), whatever else the container
+      holds, and the same test says its order is the right one (a unit
+      whose lenses differ: 1, 2 leaves 0.72 px median across the epipolar
+      lines, 2, 1 leaves 2.11).
+    - **The change.** `parse_video_meta` keeps the container's entries 1
+      to 4 and decides once the message is read: a file whose model string
+      is the 360 II's (`OSMO_360_II_MODEL`, the string the eye swap looks
+      for) takes 3 / 4 when both hold a focal length, else 1 / 2, and
+      gives the even entry to `lens_a` (stream 0) and the odd one to
+      `lens_b`. `lens_a` keeps the odd entry's mount quaternion, which the
+      IMU basis reads (every 360 II file seen writes zeros there, and the
+      basis then uses its own value: stabilization is as it was).
+      `DjiOsvImu::lens_a` / `lens_b` are documented as the lens of stream 0
+      / stream 1, which is how every reader uses them. Tests: the entries
+      and order of both generations, a 360 II file without 3 / 4, the
+      mount quaternion.
+    - **Through the app.** The preview worker's half-equirect frames of
+      the user's two clips (2048 px an eye, 11.4 px a degree,
+      stabilization off; four moments of the first, three of the second),
+      rendered before and after: points matched between the two halves,
+      the best rotation between the eyes fitted on the far ones (sky and
+      skyline; in the second clip without the columns that hold a near
+      wall). Left after it, median / 90th percentile in pixels: 2.32 /
+      4.61 and 1.52 / 3.10 before, 0.66 / 1.70 and 0.52 / 1.33 after; its
+      vertical part on the first clip 0.77 / 1.49 before, 0.29 / 0.86
+      after. The app's own Auto align measure says little here: its
+      residual is taken over the patches it keeps, and it drops what does
+      not fit one rotation. Run as the button runs it and again with its
+      answer applied, the old reading given through the Override fields
+      (which reproduce the file's reading: 0.048° against 0.047° for the
+      new one): 0.066° over 65 patches, then 0.008° over 44; the new
+      reading 0.047° over 80, then 0.008° over 63.
+    - **Stored lists.** The seven lists of `land_verify.sh` are the stored
+      ones line for line (65 export lines, 169 preview lines), the
+      first-generation clip in 5 export lines and 20 preview lines of
+      them. No stored list held a 360 II clip.
+    - **Not done.** (1) The temperature term. A 360 II entry states a
+      reference temperature (f25: 30 °C on one unit, 36 °C on the other)
+      and a coefficient (f31, 8.1e-5 a degree), and DJI scales the focal
+      length by `1 + k (T − T_ref)`, `T` the frame's sensor temperature
+      (`[3.2.12.1]`, one for each sensor: the second `djmd` track holds
+      the second sensor's frame records, 3 to 4 °C warmer). On the clips
+      at hand that is −0.2 % to +0.2 %, the same for both lenses within
+      0.03 %: 3 px of scale at the rim, nothing between the eyes. (2) The
+      August unit's quarter of a percent between its lenses under 3 / 4.
+      (3) Nobody has looked at the fixed clips in the window or on a
+      headset. (4) Windows has not compiled it (shared code, no platform
+      gate). (5) Offsets found for a 360 II clip under the old reading
+      stay as they are: they belong to another picture, and the clip
+      wants aligning again.
+
 27. **2.5.5 release (2026-11-07, Mac) — PUBLISHED: tag `v2.5.5` @ `90f11b7`
    (`gh release edit v2.5.5 --draft=false --latest`; assets = DMG + mac app
    zip + darwin-only `latest.json`, live at `releases/latest/download/latest.json`
@@ -7901,7 +8009,11 @@ slash string literals); `include_str!`'d shaders + `assets/` are portable.
 Empirically matched to DJI Studio's output, bit-for-bit.
 Per-lens calib block in the OSV protobuf (`vr180-fisheye/src/dji_osv.rs`):
 `1=fx 2=fy 3=cx 4=cy 5..8=k1..k4 10=W 11=H 15=k5 20=[p1,p2]
-21=mount_quat`. Projection (in every KB WGSL shader's `project_kb`):
+21=mount_quat`. Which blocks: the OSMO 360 reads entries 1 and 2 of
+`[2.6]`, entry 1 for stream 0; the 360 II reads entries 3 and 4 of `[2.5]`,
+the EVEN one for stream 0 (item 71: its streams are in the other order, and
+1 / 2 are not the pair DJI Studio loads). Projection (in every KB WGSL
+shader's `project_kb`):
 
 ```
 θ_d = θ + k1·θ³ + k2·θ⁵ + k3·θ⁷ + k4·θ⁹ + k5·θ¹¹      # 5-coeff Kannala-Brandt

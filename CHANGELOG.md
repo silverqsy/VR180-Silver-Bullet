@@ -210,6 +210,37 @@ picture, the order of the eyes and the stabilization were right with the
   two steps is the one the same frame has when enhanced in one, byte for
   byte, and the frame exported from it is the same frame.
 
+### DJI Osmo 360 II: each eye from its own lens
+
+An Osmo 360 II file holds more than one measurement of each of its two
+lenses, and its two video streams are in the other order than the Osmo
+360's. The app read the first pair of measurements and gave them to the
+streams in the first generation's order: each eye was rendered from the
+other lens's numbers, and from a measurement that the maker's own software
+does not use (on one unit its focal length is 1 % off the one that
+software reads). Two eyes rendered that way differ by a scale and by a
+shift of the centre, and both grow towards the edge of the view. No yaw,
+pitch or roll takes that out: such a clip could not be aligned, by hand or
+by Auto align.
+
+- **Now.** The app reads the pair the maker's software reads (the third
+  and fourth entry of the file; the first two where a file has no such
+  pair) and gives each stream its own lens. Which eye is left and which is
+  right does not change: that was right before.
+- **How much.** It depends on the unit: on how different its two lenses
+  are and how far its two measurements are apart. Measured on two units
+  from points matched between the two streams of one instant, each turned
+  into a ray by the lens data. Points far away must then differ by one
+  rotation, and what is left after the best rotation is what no alignment
+  can take out. Half of the far points were left more than 4.6 pixels of
+  a 3840 frame apart on one unit (a quarter of a degree) and 5.7 on the
+  other; now 0.9 and 1.3.
+- **Clips aligned before.** An Osmo 360 II clip's picture moves by a few
+  pixels in each eye. Run Auto align again, or set the offsets again, for
+  a clip that was aligned with the old reading.
+- **Osmo 360.** The first generation's files are read as before, and its
+  exports and previews are the same bytes.
+
 ### Joined files: enhanced frames in every clip or in none
 
 - **All of the clips, or none.** A file joined from several clips reads a

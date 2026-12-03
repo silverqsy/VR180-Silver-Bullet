@@ -151,13 +151,15 @@ pub(crate) fn first_chapter_of(path: &std::path::Path) -> std::path::PathBuf {
 
 /// True when an OSV was recorded by the OSMO 360 **II** ("Osmo OQ002").
 /// The II's two video streams arrive eye-swapped relative to the I after
-/// the VR180 mod, so fresh clips seed `fisheye_swap_eyes = true`. Cheap:
-/// byte-sniffs the model string in the djmd head (moov-only read, no
+/// the VR180 mod, so fresh clips seed `fisheye_swap_eyes = true` (the lens
+/// data follows the streams the same way: `dji_osv::parse_video_meta`).
+/// Cheap: byte-sniffs the model string in the djmd head (moov-only read, no
 /// full metadata parse), so it's safe on the batch-add path even for
 /// NAS files.
 pub(crate) fn osv_is_osmo_ii(path: &std::path::Path) -> bool {
+    let model = vr180_fisheye::dji_osv::OSMO_360_II_MODEL.as_bytes();
     vr180_pipeline::decode::extract_dji_calib_blob(path)
-        .map(|b| b.windows(10).any(|w| w == b"Osmo OQ002"))
+        .map(|b| b.windows(model.len()).any(|w| w == model))
         .unwrap_or(false)
 }
 

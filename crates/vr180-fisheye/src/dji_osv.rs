@@ -152,9 +152,12 @@ pub struct DjiOsvImu {
     /// Per-frame high-rate quaternion stream (field 3 → lens_A path).
     /// Typically ~33 samples per video frame → ~990 Hz at 29.97 fps.
     pub high_rate_quats: Vec<Vec<Quat>>,
-    /// Lens-A calibration (right eye → stream 0).
+    /// Calibration of the lens behind video stream 0 (the right eye). The
+    /// file's entry 1 on the OSMO 360; entry 4 (or 2) on the 360 II, whose
+    /// streams are in the other order: see `parse_video_meta`.
     pub lens_a: DjiLensCalib,
-    /// Lens-B calibration (left eye → stream 1).
+    /// Calibration of the lens behind video stream 1 (the left eye): entry
+    /// 2 on the OSMO 360, entry 3 (or 1) on the 360 II.
     pub lens_b: DjiLensCalib,
     /// Camera model string from the video-meta header (`[2.2.1.4]`) —
     /// "Osmo OQ001" = OSMO 360, "Osmo OQ002" = OSMO 360 II. Used for
@@ -470,8 +473,13 @@ fn parse_clip_header(buf: &[u8], out: &mut DjiOsvImu) -> Result<()> {
     Ok(())
 }
 
+/// The model string of the OSMO 360 II (`[2.2.1.4]`).
+pub const OSMO_360_II_MODEL: &str = "Osmo OQ002";
+
 fn parse_video_meta(buf: &[u8], out: &mut DjiOsvImu) -> Result<()> {
     let fields = walk_fields(buf)?;
+    // The calibration container's entries 1 to 4.
+    let mut entries: [Option<DjiLensCalib>; 4] = Default::default();
     for f in &fields {
         // Calibration container. OSMO 360 (`dvtm` v1) stores it in field
         // 6; OSMO 360 II (`dvtm_OQ102.proto`) moved it to field 5 with
@@ -482,22 +490,10 @@ fn parse_video_meta(buf: &[u8], out: &mut DjiOsvImu) -> Result<()> {
             && matches!(f.wire, WireType::LengthDelimited)
         {
             let container = f.bytes(buf);
-            let inner = walk_fields(container)?;
-            // Lens-A is field 1, Lens-B is field 2 — SAME on both the OSMO
-            // 360 (container field 6) and the II (container field 5).
-            // Confirmed against DJI Studio's output on BOTH cameras: the
-            // per-sensor mesh loads entry 2 for the forward (0°) sensor and
-            // entry 1 for the backward (180°) sensor on BOTH generations,
-            // i.e. the entry↔sensor↔role mapping is identical — so the II
-            // uses the v1 assignment. (A rig-pitch-immune disparity test
-            // agrees: v1-style pairing residual-STD 5.9 px vs reversed 7.2 px.)
-            for lens in inner {
+            for lens in walk_fields(container)? {
                 if !matches!(lens.wire, WireType::LengthDelimited) { continue; }
-                let calib = parse_lens_calib(lens.bytes(container))?;
-                match lens.field_num {
-                    1 => out.lens_a = calib,
-                    2 => out.lens_b = calib,
-                    _ => {}
+                if let n @ 1..=4 = lens.field_num {
+                    entries[n as usize - 1] = Some(parse_lens_calib(lens.bytes(container))?);
                 }
             }
         }
@@ -521,6 +517,50 @@ fn parse_video_meta(buf: &[u8], out: &mut DjiOsvImu) -> Result<()> {
                 }
             }
         }
+    }
+
+    // Which entry describes which stream. Odd entries are the lens the file
+    // calls backward (f12 = ±180°), even ones the forward lens (f12 = 0°).
+    //
+    // OSMO 360: stream 0 is the backward lens, and entries 1 and 2 are read
+    // (3 to 10 are empty).
+    //
+    // OSMO 360 II: stream 0 is the FORWARD lens, so the entries cross over,
+    // and the pair to read is 3 and 4: the one DJI Studio's dewarp loads
+    // (its lens values at run time are these two entries bit for bit). 1
+    // and 2 are another measurement of the same two lenses, up to 1 % apart
+    // in focal length on one unit. Measured on two units from points matched
+    // between the two streams of one instant, each turned into a ray by an
+    // entry: far points must then differ by one rotation, and what is left
+    // after the best rotation is the lens data's own error. Median left, in
+    // source pixels, for the entries given to stream 0 and stream 1:
+    //
+    //              unit A   unit B
+    //     1, 2      4.6      5.7     (read until 2026-12-02)
+    //     3, 4      1.5      5.7
+    //     2, 1      3.2      1.4
+    //     4, 3      0.9      1.3
+    //
+    // (With 4, 3 a focal length left free on one lens comes out as 1.0000
+    // of the entry's on unit A and takes nothing more off.) Eyes rendered
+    // from the wrong entries differ by a scale and a shift of the centre,
+    // which no alignment of yaw, pitch and roll takes out. A first-generation
+    // unit under the same test: 1, 2 leaves 0.7 across the epipolar lines,
+    // 2, 1 leaves 2.1.
+    let [e1, e2, e3, e4] = entries;
+    if out.camera_model.as_deref() == Some(OSMO_360_II_MODEL) {
+        let measured = |e: &Option<DjiLensCalib>| e.as_ref().is_some_and(|c| c.fx.is_some_and(|f| f > 0.0));
+        let (backward, forward) = if measured(&e3) && measured(&e4) { (e3, e4) } else { (e1, e2) };
+        let (mut stream0, mut stream1) = (forward.unwrap_or_default(), backward.unwrap_or_default());
+        // The IMU basis is read from `lens_a`'s mount quaternion and was
+        // set up with the backward lens's: it stays that one. (Every 360 II
+        // file seen writes zeros there, which the basis answers with its
+        // built-in value.)
+        std::mem::swap(&mut stream0.mount_quat_xyzw, &mut stream1.mount_quat_xyzw);
+        (out.lens_a, out.lens_b) = (stream0, stream1);
+    } else {
+        if let Some(c) = e1 { out.lens_a = c; }
+        if let Some(c) = e2 { out.lens_b = c; }
     }
     Ok(())
 }
@@ -959,6 +999,84 @@ mod tests {
         assert!((parsed2.readout_ms.unwrap() - 16.063).abs() < 1e-2);
         // No header → no readout (callers fall back to the per-mode table).
         assert!(DjiOsvImu::parse(&[]).expect("parse").readout_ms.is_none());
+    }
+
+    /// A `video_meta` message: the device block with `model`, and the
+    /// calibration container at `container` holding one entry per
+    /// `(number, fx)`; an `fx` of zero writes the entry empty, as the
+    /// files pad the numbers they do not use. Entry `n` carries the mount
+    /// quaternion `(n, 0, 0, 0)`.
+    fn video_meta(model: &str, container: u32, lenses: &[(u32, f32)]) -> Vec<u8> {
+        fn varint(buf: &mut Vec<u8>, mut v: u64) {
+            loop {
+                let b = (v & 0x7F) as u8;
+                v >>= 7;
+                if v == 0 { buf.push(b); break; } else { buf.push(b | 0x80); }
+            }
+        }
+        fn ld(buf: &mut Vec<u8>, field_num: u32, inner: &[u8]) {
+            varint(buf, ((field_num << 3) | 2) as u64);
+            varint(buf, inner.len() as u64);
+            buf.extend_from_slice(inner);
+        }
+        fn f32_field(buf: &mut Vec<u8>, field_num: u32, v: f32) {
+            varint(buf, ((field_num << 3) | 5) as u64);
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut name = Vec::new();
+        ld(&mut name, 4, model.as_bytes());
+        let mut device = Vec::new();
+        ld(&mut device, 1, &name);
+        let mut entries = Vec::new();
+        for &(n, fx) in lenses {
+            let mut lens = Vec::new();
+            if fx > 0.0 {
+                f32_field(&mut lens, 1, fx);
+                f32_field(&mut lens, 3, 1900.0 + n as f32);
+                let quat: Vec<u8> = [n as f32, 0.0, 0.0, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+                ld(&mut lens, 21, &quat);
+            } else {
+                ld(&mut lens, 20, &[0u8; 8]);
+            }
+            ld(&mut entries, n, &lens);
+        }
+        let mut meta = Vec::new();
+        ld(&mut meta, 2, &device);
+        ld(&mut meta, container, &entries);
+        let mut blob = Vec::new();
+        ld(&mut blob, 2, &meta);
+        blob
+    }
+
+    #[test]
+    fn the_first_generation_reads_entries_1_and_2_in_order() {
+        let blob = video_meta("Osmo OQ001", 6, &[(1, 1001.0), (2, 1002.0), (3, 0.0), (4, 0.0), (11, 1011.0), (12, 1012.0)]);
+        let imu = DjiOsvImu::parse(&blob).expect("parse");
+        assert_eq!((imu.lens_a.fx, imu.lens_b.fx), (Some(1001.0), Some(1002.0)));
+        assert_eq!((imu.lens_a.cx, imu.lens_b.cx), (Some(1901.0), Some(1902.0)));
+        assert_eq!(imu.lens_a.mount_quat_xyzw, Some([1.0, 0.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn the_second_generation_reads_entries_3_and_4_crossed() {
+        let blob = video_meta(OSMO_360_II_MODEL, 5, &[(1, 1001.0), (2, 1002.0), (3, 1003.0), (4, 1004.0), (5, 0.0), (11, 1011.0), (12, 1012.0)]);
+        let imu = DjiOsvImu::parse(&blob).expect("parse");
+        // Stream 0 is the forward lens: the even entry.
+        assert_eq!((imu.lens_a.fx, imu.lens_b.fx), (Some(1004.0), Some(1003.0)));
+        assert_eq!((imu.lens_a.cx, imu.lens_b.cx), (Some(1904.0), Some(1903.0)));
+        // The mount quaternion `lens_a` carries is still the backward lens's.
+        assert_eq!(imu.lens_a.mount_quat_xyzw, Some([3.0, 0.0, 0.0, 0.0]));
+        assert_eq!(imu.lens_b.mount_quat_xyzw, Some([4.0, 0.0, 0.0, 0.0]));
+
+        // Entries 3 and 4 empty, or one of them: 1 and 2, crossed all the same.
+        for lenses in [&[(1, 1001.0), (2, 1002.0), (3, 0.0), (4, 0.0)][..], &[(1, 1001.0), (2, 1002.0), (3, 1003.0)], &[(1, 1001.0), (2, 1002.0)]] {
+            let imu = DjiOsvImu::parse(&video_meta(OSMO_360_II_MODEL, 5, lenses)).expect("parse");
+            assert_eq!((imu.lens_a.fx, imu.lens_b.fx), (Some(1002.0), Some(1001.0)), "{lenses:?}");
+            assert_eq!(imu.lens_a.mount_quat_xyzw, Some([1.0, 0.0, 0.0, 0.0]));
+        }
+        // No calibration at all: nothing read, nothing invented.
+        let imu = DjiOsvImu::parse(&video_meta(OSMO_360_II_MODEL, 5, &[])).expect("parse");
+        assert_eq!((imu.lens_a.fx, imu.lens_b.fx), (None, None));
     }
 
     #[test]
