@@ -7842,6 +7842,19 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
     - **MAC SIDE.** `gpu.rs`: `unix_lines` in the two splices of
       `log_display.wgsl`, which changes nothing on a checkout with bare
       line feeds. Pull, build, the `log_display` tests.
+    - **MAC SIDE PULLED IT (2026-12-03, Mac):** `8f1c009` to `a2181ff`, the
+      two commits of this item. It builds; tests braw 6, core 67, fisheye
+      95, gui 105, pipeline 356, the numbers of the push, the two GPU
+      tests of the stage among them; no changed line lies inside a
+      macOS-gated item. The three files the two splices read
+      (`log_display.wgsl`, `log_display_hlg.wgsl`,
+      `log_display_coded.wgsl`) hold no carriage return on this checkout:
+      `unix_lines` returns each as it is and both variants are the text
+      they were, so the stored lists were not run for it. With these two,
+      each of the four splices of `gpu.rs` on an anchor of several lines
+      goes through `unix_lines` (the two lens-frame ones did); every
+      other replacement in the files that load a kernel is within one
+      line, and `shader_compose` walks `lines()`.
 
 27. **2.5.5 release (2026-11-07, Mac) — PUBLISHED: tag `v2.5.5` @ `90f11b7`
    (`gh release edit v2.5.5 --draft=false --latest`; assets = DMG + mac app
