@@ -107,7 +107,7 @@ fn clip(path: &Path, kind: SourceKind, eye: u32, fps: f32, settings: &Settings) 
         path: path.into(), fps, duration_sec: 10.0, source_kind: kind,
         fisheye_eye_w: eye, fisheye_eye_h: eye, width: eye, height: eye,
         settings: settings.clone(), status: super::BatchStatus::Idle, selected: false, x6: None, raw_one_lens: false, raw_frame: None,
-        four_channel_sound: false, take: None, upside_down: None, offline: None, before_take: None, copy: None, take_failed: None, stand_in: None,
+        four_channel_sound: false, hlg: false, take: None, upside_down: None, offline: None, before_take: None, copy: None, take_failed: None, stand_in: None,
     }
 }
 

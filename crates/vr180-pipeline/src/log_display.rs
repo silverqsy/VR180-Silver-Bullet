@@ -7,8 +7,9 @@
 //! picture is made this way instead, in the place the LUT has in the stack:
 //!
 //! 1. The codes become the scene's light, each channel through the camera's
-//!    curve ([`vr180_core::LogCurve`]: for Insta360's I-Log the curve and
-//!    the BT.2020 primaries of the maker's own description of it).
+//!    curve ([`vr180_core::SceneCurve`]), as the camera's maker describes
+//!    the clip ([`SceneCoding`]: the curve and the primaries of the light
+//!    it holds).
 //! 2. The light goes from the camera's primaries to the picture's
 //!    ([`crate::raw_color::Primaries`]): one matrix, the same light for
 //!    every colour both hold. What the picture's primaries cannot hold is
@@ -30,8 +31,72 @@
 //! Without a LUT the neutral curve is the identity and the picture is the
 //! clip's codes, in the picture's primaries.
 
-use crate::raw_color::{apply, convert_primaries, Primaries, Xy, M3, REC2020_PRIMARIES};
-use vr180_core::LogCurve;
+use crate::raw_color::{apply, convert_primaries, Primaries, Xy, M3, P3_PRIMARIES, REC2020_PRIMARIES, REC709_PRIMARIES};
+use vr180_core::{LogCurve, SceneCurve};
+
+/// Blackmagic Wide Gamut of colour science generation 5: the primaries of
+/// Blackmagic's "Generation 5 Color Science" (2021). Its white is D65 as
+/// that paper rounds it (0.3127170, 0.3290312), taken here as the D65 of
+/// every other set, so a grey stays a grey.
+pub const BLACKMAGIC_WIDE_GAMUT_GEN5: [Xy; 3] =
+    [Xy { x: 0.7177215, y: 0.3171181 }, Xy { x: 0.2280410, y: 0.8615690 }, Xy { x: 0.1005841, y: -0.0820452 }];
+
+/// DaVinci Wide Gamut: the primaries of Blackmagic's "DaVinci Wide Gamut"
+/// (2020), with a D65 white.
+pub const DAVINCI_WIDE_GAMUT: [Xy; 3] = [Xy { x: 0.8000, y: 0.3130 }, Xy { x: 0.1682, y: 0.9877 }, Xy { x: 0.0790, y: -0.1155 }];
+
+/// How a clip's codes hold the scene, as the camera's maker states it: the
+/// curve, and the primaries of the light (D65 white).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SceneCoding {
+    pub curve: SceneCurve,
+    pub primaries: [Xy; 3],
+}
+
+impl SceneCoding {
+    /// Insta360 I-Log: the curve and the BT.2020 primaries of Insta360's
+    /// "I-Log White Paper" (June 2026).
+    pub const INSTA360_ILOG: SceneCoding = SceneCoding { curve: SceneCurve::Log(LogCurve::INSTA360_ILOG), primaries: REC2020_PRIMARIES };
+    /// Hybrid Log-Gamma in BT.2020 primaries (ITU-R BT.2100): what a
+    /// stream tagged `arib-std-b67` / `bt2020` is.
+    pub const HLG_BT2020: SceneCoding = SceneCoding { curve: SceneCurve::Hlg, primaries: REC2020_PRIMARIES };
+    /// Blackmagic Design Film in Blackmagic Wide Gamut, both of generation
+    /// 5: a Blackmagic RAW clip of that generation as it is shot.
+    pub const BLACKMAGIC_FILM_GEN5: SceneCoding =
+        SceneCoding { curve: SceneCurve::Log(LogCurve::BLACKMAGIC_FILM_GEN5), primaries: BLACKMAGIC_WIDE_GAMUT_GEN5 };
+    /// DaVinci Intermediate in DaVinci Wide Gamut.
+    pub const DAVINCI_INTERMEDIATE: SceneCoding =
+        SceneCoding { curve: SceneCurve::Log(LogCurve::DAVINCI_INTERMEDIATE), primaries: DAVINCI_WIDE_GAMUT };
+
+    /// What the Blackmagic RAW SDK decodes under a gamma and a gamut of
+    /// its lists, in colour science generation `gen`: `None` for a gamma
+    /// that is no published curve of scene light (the video gammas, the
+    /// editable one) and for a gamut whose primaries are not taken here.
+    /// The Film gamma and the "Blackmagic Design" gamut are another curve
+    /// and other primaries in each generation: only generation 5's are
+    /// published as one curve and one set for every camera.
+    pub fn blackmagic(gen: u16, gamma: &str, gamut: &str) -> Option<SceneCoding> {
+        let curve = match gamma {
+            "Blackmagic Design Film" if gen == 5 => LogCurve::BLACKMAGIC_FILM_GEN5,
+            "DaVinci Intermediate" => LogCurve::DAVINCI_INTERMEDIATE,
+            _ => return None,
+        };
+        let primaries = match gamut {
+            "Blackmagic Design" if gen == 5 => BLACKMAGIC_WIDE_GAMUT_GEN5,
+            "DaVinci Wide Gamut" => DAVINCI_WIDE_GAMUT,
+            "Rec.709" => REC709_PRIMARIES,
+            "Rec.2020" => REC2020_PRIMARIES,
+            "DCI-P3 D65" => P3_PRIMARIES,
+            _ => return None,
+        };
+        Some(SceneCoding { curve: SceneCurve::Log(curve), primaries })
+    }
+
+    /// The stage that renders such a clip in `picture`'s primaries.
+    pub fn display(self, picture: Primaries) -> LogDisplay {
+        LogDisplay { curve: self.curve, camera: self.primaries, picture }
+    }
+}
 
 /// Samples of a neutral curve: codes 0 to 1, equally spaced. A multiple of
 /// the lattices a LUT comes in (17, 33, 65 points), so their nodes are
@@ -46,7 +111,7 @@ pub const DISPLAY_GAMMA: f64 = crate::hdr_out::SDR_GAMMA;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LogDisplay {
     /// The curve the clip's codes are in.
-    pub curve: LogCurve,
+    pub curve: SceneCurve,
     /// The primaries of the scene light those codes hold (D65 white).
     pub camera: [Xy; 3],
     /// The primaries the picture is rendered in.
@@ -54,10 +119,9 @@ pub struct LogDisplay {
 }
 
 impl LogDisplay {
-    /// An Insta360 I-Log clip: the curve and the BT.2020 primaries of
-    /// Insta360's "I-Log White Paper" (June 2026).
+    /// An Insta360 I-Log clip ([`SceneCoding::INSTA360_ILOG`]).
     pub fn ilog(picture: Primaries) -> Self {
-        Self { curve: LogCurve::INSTA360_ILOG, camera: REC2020_PRIMARIES, picture }
+        SceneCoding::INSTA360_ILOG.display(picture)
     }
 
     /// Scene light in the camera's primaries → in the picture's.
@@ -70,9 +134,10 @@ impl LogDisplay {
     pub fn apply(&self, neutral: &[f32], codes: [f64; 3]) -> [f64; 3] {
         let scene = codes.map(|c| self.curve.decode(c.clamp(0.0, 1.0)));
         // Each channel of the picture as the code the curve gives its
-        // light. The curve's straight toe runs on below black (a clip's
+        // light. A curve's straight toe runs on below black (a clip's
         // noise lies to both sides of it), down to code 0; a channel the
-        // picture's primaries cannot hold ends there.
+        // picture's primaries cannot hold ends there. (Hybrid Log-Gamma
+        // has no code under black: such a channel is code 0, black.)
         let code = apply(&self.matrix(), scene).map(|x| self.curve.encode(x).clamp(0.0, 1.0));
         let hi = code[0].max(code[1]).max(code[2]);
         let lo = code[0].min(code[1]).min(code[2]);
@@ -90,15 +155,21 @@ impl LogDisplay {
     /// the matrix's three rows, the curve's toe (slope, offset, the scene
     /// value and the code where it ends), its logarithm (scale, offset,
     /// bias) with the display gamma, the table's last index, then the
-    /// neutral curve, a sample to every four floats.
+    /// neutral curve, a sample to every four floats. Hybrid Log-Gamma's
+    /// own shader (the same block) has its constants written in it and
+    /// reads the display gamma only.
     pub(crate) fn uniform_data(&self, neutral: &[f32]) -> Vec<f32> {
         assert_eq!(neutral.len(), NEUTRAL_SAMPLES);
         let m = self.matrix();
-        let c = &self.curve;
         let mut data = Vec::with_capacity(UNIFORM_BYTES as usize / 4);
         for row in m {
             data.extend_from_slice(&[row[0] as f32, row[1] as f32, row[2] as f32, 0.0]);
         }
+        let c = match self.curve {
+            SceneCurve::Log(curve) => curve,
+            // (Not read; a straight line, so nothing in the block is out of the ordinary.)
+            SceneCurve::Hlg => LogCurve { lin_slope: 1.0, lin_offset: 0.0, lin_cut: 0.0, code_cut: 0.0, log_scale: 1.0, log_offset: 0.0, log_bias: 1.0 },
+        };
         data.extend_from_slice(&[c.lin_slope as f32, c.lin_offset as f32, c.lin_cut as f32, c.code_cut as f32]);
         data.extend_from_slice(&[c.log_scale as f32, c.log_offset as f32, c.log_bias as f32, DISPLAY_GAMMA as f32]);
         data.extend_from_slice(&[(NEUTRAL_SAMPLES - 1) as f32, 0.0, 0.0, 0.0]);
@@ -144,9 +215,18 @@ mod tests {
 
     const ILOG: LogCurve = LogCurve::INSTA360_ILOG;
 
+    fn lut(asset: &str) -> vr180_core::color::Cube3DLut {
+        let path = format!("{}/../vr180-gui/assets/{asset}", env!("CARGO_MANIFEST_DIR"));
+        vr180_core::color::Cube3DLut::from_str(&std::fs::read_to_string(path).expect("a built-in LUT")).expect("a cube")
+    }
+
     fn x6_lut() -> vr180_core::color::Cube3DLut {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../vr180-gui/assets/insta360_x6_ilog_to_rec709.cube");
-        vr180_core::color::Cube3DLut::from_str(&std::fs::read_to_string(path).expect("the X6 LUT")).expect("a cube")
+        lut("insta360_x6_ilog_to_rec709.cube")
+    }
+
+    /// The LUT the app renders a QooCam HLG clip with.
+    fn hlg_lut() -> vr180_core::color::Cube3DLut {
+        lut("kandao_hlg_bt2020_to_rec709.cube")
     }
 
     /// The paper's own table: no light is code 0.0906, an 18 % grey 0.422,
@@ -163,6 +243,102 @@ mod tests {
         for row in m {
             assert!((row.iter().sum::<f64>() - 1.0).abs() < 1e-12, "a grey stays a grey: {row:?}");
         }
+    }
+
+    /// The other clips the stage renders, as their makers state them:
+    /// Blackmagic's two sets of primaries are the published ones (they give
+    /// the published matrices to XYZ), a grey stays a grey from every one
+    /// of them, and the Blackmagic RAW SDK's names for a decode are taken
+    /// for what is published under them and for nothing else.
+    #[test]
+    fn the_other_codings_are_their_makers() {
+        use crate::raw_color::rgb_to_xyz;
+        let near = |m: M3, want: M3, tol: f64| m.iter().flatten().zip(want.iter().flatten()).all(|(a, b)| (a - b).abs() < tol);
+        // Blackmagic Wide Gamut with the white its paper gives: the paper's matrix.
+        let bmd = rgb_to_xyz(BLACKMAGIC_WIDE_GAMUT_GEN5, Xy { x: 0.3127170, y: 0.3290312 });
+        assert!(near(bmd, [[0.606530, 0.220408, 0.123479], [0.267989, 0.832731, -0.100720], [-0.029442, -0.086611, 1.204861]], 2e-6), "{bmd:?}");
+        // ...and with the D65 of the other sets, as it is taken here: the same to three decimals.
+        assert!(near(rgb_to_xyz(BLACKMAGIC_WIDE_GAMUT_GEN5, Xy::D65), bmd, 5e-4));
+        let dwg = rgb_to_xyz(DAVINCI_WIDE_GAMUT, Xy::D65);
+        assert!(near(dwg, [[0.70062239, 0.14877482, 0.10105872], [0.27411851, 0.87363190, -0.14775041], [-0.09896291, -0.13789533, 1.32591599]], 2e-6), "{dwg:?}");
+        for coding in [SceneCoding::INSTA360_ILOG, SceneCoding::HLG_BT2020, SceneCoding::BLACKMAGIC_FILM_GEN5, SceneCoding::DAVINCI_INTERMEDIATE] {
+            for picture in [Primaries::Rec709, Primaries::P3] {
+                let stage = coding.display(picture);
+                assert_eq!((stage.curve, stage.camera, stage.picture), (coding.curve, coding.primaries, picture));
+                for row in stage.matrix() {
+                    assert!((row.iter().sum::<f64>() - 1.0).abs() < 1e-12, "a grey stays a grey: {row:?}");
+                }
+            }
+        }
+        assert_eq!(LogDisplay::ilog(Primaries::P3), SceneCoding::INSTA360_ILOG.display(Primaries::P3));
+        assert_eq!(SceneCoding::HLG_BT2020.primaries, SceneCoding::INSTA360_ILOG.primaries);
+
+        // A Blackmagic RAW decode: generation 5's Film in its own gamut is the published pair...
+        let film = "Blackmagic Design Film";
+        assert_eq!(SceneCoding::blackmagic(5, film, "Blackmagic Design"), Some(SceneCoding::BLACKMAGIC_FILM_GEN5));
+        // ...in a gamut of standard primaries it is the same curve over those...
+        let in_p3 = SceneCoding::blackmagic(5, film, "DCI-P3 D65").expect("Film in P3");
+        assert_eq!((in_p3.curve, in_p3.primaries), (SceneCoding::BLACKMAGIC_FILM_GEN5.curve, P3_PRIMARIES));
+        assert_eq!(SceneCoding::blackmagic(5, film, "Rec.2020").map(|c| c.primaries), Some(REC2020_PRIMARIES));
+        assert_eq!(SceneCoding::blackmagic(5, film, "Rec.709").map(|c| c.primaries), Some(REC709_PRIMARIES));
+        // ...and another generation's Film, or its "Blackmagic Design" gamut, is not this one.
+        assert_eq!(SceneCoding::blackmagic(4, film, "Blackmagic Design"), None);
+        assert_eq!(SceneCoding::blackmagic(4, film, "Rec.709"), None);
+        assert_eq!(SceneCoding::blackmagic(4, "DaVinci Intermediate", "Blackmagic Design"), None);
+        // DaVinci Intermediate is one curve in every generation.
+        for gen in [4, 5, 6] {
+            assert_eq!(SceneCoding::blackmagic(gen, "DaVinci Intermediate", "DaVinci Wide Gamut"), Some(SceneCoding::DAVINCI_INTERMEDIATE), "generation {gen}");
+        }
+        // A gamma that is a rendering for a display, and a gamut not taken here: no such description.
+        for gamma in ["Blackmagic Design Video", "Blackmagic Design Extended Video", "Blackmagic Design Custom", "Rec.709", "Linear", "Rec.2100 Hybrid Log Gamma"] {
+            assert_eq!(SceneCoding::blackmagic(5, gamma, "Blackmagic Design"), None, "{gamma}");
+        }
+        assert_eq!(SceneCoding::blackmagic(5, film, "ACES AP0"), None);
+    }
+
+    /// A Hybrid Log-Gamma clip goes the way an I-Log clip does: a grey is
+    /// what its LUT shows, a colour's largest and smallest channel go
+    /// through the neutral curve with the middle one in its place, and a
+    /// colour Rec.709 cannot hold keeps in P3 the channel Rec.709 loses.
+    #[test]
+    fn an_hlg_clip_goes_the_same_way() {
+        let hlg = SceneCurve::Hlg;
+        let lut = hlg_lut();
+        let neutral = neutral_table(Some((&lut, 1.0)));
+        let stage = SceneCoding::HLG_BT2020.display(Primaries::P3);
+        for i in 0..=1000 {
+            let code = i as f64 / 1000.0;
+            let want = crate::tone_gpu::lut_grey(&lut, 1.0, code as f32) as f64;
+            let got = stage.apply(&neutral, [code; 3]);
+            assert!(got.iter().all(|v| (v - want).abs() < 5e-5), "code {code}: {got:?} for {want}");
+        }
+        let m = stage.matrix();
+        for codes in [[0.50, 0.45, 0.40], [0.35, 0.55, 0.62], [0.70, 0.30, 0.20], [0.2, 0.2, 0.9], [0.02, 0.6, 0.01]] {
+            let light = apply(&m, codes.map(|c| hlg.decode(c)));
+            let code = light.map(|x| hlg.encode(x).clamp(0.0, 1.0));
+            let out = stage.apply(&neutral, codes);
+            let (hi, lo) = ((0..3).max_by(|a, b| code[*a].total_cmp(&code[*b])).unwrap(), (0..3).min_by(|a, b| code[*a].total_cmp(&code[*b])).unwrap());
+            assert!((out[hi] - sample(&neutral, code[hi])).abs() < 1e-9 && (out[lo] - sample(&neutral, code[lo])).abs() < 1e-9, "{codes:?}: {out:?}");
+            let mid = 3 - hi - lo;
+            let place = (hlg.decode(code[mid]) - hlg.decode(code[lo])) / (hlg.decode(code[hi]) - hlg.decode(code[lo]));
+            let want = (out[lo].powf(DISPLAY_GAMMA) + place * (out[hi].powf(DISPLAY_GAMMA) - out[lo].powf(DISPLAY_GAMMA))).powf(1.0 / DISPLAY_GAMMA);
+            assert!((out[mid] - want).abs() < 1e-9, "{codes:?}: middle {} for {want}", out[mid]);
+        }
+        // A red next to P3's own, at a tenth of the peak, as BT.2020 light in HLG codes (P3's red itself
+        // is a hair outside BT.2020, and HLG has no code for light under zero): P3 holds it as it is, and
+        // Rec.709 has no light to give its green, which ends at black.
+        let none = neutral_table(None);
+        let p3_to_2020 = mul(&invert(&rgb_to_xyz(REC2020_PRIMARIES, Xy::D65)).unwrap(), &rgb_to_xyz(Primaries::P3.xy(), Xy::D65));
+        let light = [0.1, 0.002, 0.002];
+        let in_2020 = apply(&p3_to_2020, light);
+        assert!(in_2020.iter().all(|x| *x > 0.0), "{in_2020:?}");
+        let red = in_2020.map(|x| hlg.encode(x));
+        let in_p3 = stage.apply(&none, red);
+        for c in 0..3 {
+            assert!((in_p3[c] - hlg.encode(light[c])).abs() < 1e-6, "{in_p3:?}");
+        }
+        let in_709 = SceneCoding::HLG_BT2020.display(Primaries::Rec709).apply(&none, red);
+        assert!(in_709[1] == 0.0 && in_709[0] > in_p3[0], "{in_709:?}");
     }
 
     /// A grey comes out as the LUT renders it, whatever the picture's
@@ -257,10 +433,13 @@ mod tests {
         t
     }
 
-    /// The stage on the GPU is the arithmetic above, with the maker's LUT's
-    /// neutral curve and without one, in both sets of primaries: greys of
-    /// every 16-bit code and colours through the whole cube, within 8 parts
-    /// in 65535. With the stage in a plan the LUT itself is not run.
+    /// The stage on the GPU is the arithmetic above, for each curve it is
+    /// built with (the toe and logarithm of I-Log, of Blackmagic's Film and
+    /// of DaVinci Intermediate; Hybrid Log-Gamma, which is another shader),
+    /// with a LUT's neutral curve and without one, in both sets of
+    /// primaries: greys of every 16-bit code and colours through the whole
+    /// cube, within 8 parts in 65535. With the stage in a plan the LUT
+    /// itself is not run.
     #[test]
     fn the_stage_on_the_gpu_is_this_arithmetic() {
         let dev = crate::gpu::Device::new().expect("device");
@@ -278,11 +457,21 @@ mod tests {
             px.extend_from_slice(&[i as u16, (65535 - i) as u16, (i.wrapping_mul(40503) & 0xffff) as u16, 40000]);
         }
         let src = texture16(&dev, w, h, &px);
-        let lut = x6_lut();
-        for (with_lut, picture) in [(true, Primaries::P3), (true, Primaries::Rec709), (false, Primaries::P3)] {
-            let stage = LogDisplay::ilog(picture);
+        let (ilog_lut, hlg_lut) = (x6_lut(), hlg_lut());
+        let (ilog, hlg, film, di) = (SceneCoding::INSTA360_ILOG, SceneCoding::HLG_BT2020, SceneCoding::BLACKMAGIC_FILM_GEN5, SceneCoding::DAVINCI_INTERMEDIATE);
+        // (A Blackmagic clip's LUT is its own file's: any LUT's neutral curve does for the arithmetic.)
+        const TOLERANCE: f64 = 8.0;
+        let mut failed = false;
+        for (name, coding, lut, picture) in [
+            ("I-Log", ilog, Some(&ilog_lut), Primaries::P3), ("I-Log", ilog, Some(&ilog_lut), Primaries::Rec709), ("I-Log", ilog, None, Primaries::P3),
+            ("HLG", hlg, Some(&hlg_lut), Primaries::P3), ("HLG", hlg, Some(&hlg_lut), Primaries::Rec709), ("HLG", hlg, None, Primaries::P3),
+            ("Film", film, Some(&ilog_lut), Primaries::P3), ("Film", film, None, Primaries::Rec709),
+            ("Intermediate", di, Some(&hlg_lut), Primaries::P3), ("Intermediate", di, None, Primaries::P3),
+        ] {
+            let with_lut = lut.is_some();
+            let stage = coding.display(picture);
             let plan = crate::gpu::ColorStackPlan {
-                lut: with_lut.then(|| (lut.clone(), 1.0)),
+                lut: lut.map(|l| (l.clone(), 1.0)),
                 log_display: Some(stage),
                 ..Default::default()
             };
@@ -294,12 +483,80 @@ mod tests {
             for (g, c) in got.chunks_exact(4).zip(px.chunks_exact(4)) {
                 let want = stage.apply(&neutral, [c[0] as f64 / 65535.0, c[1] as f64 / 65535.0, c[2] as f64 / 65535.0]);
                 for ch in 0..3 {
-                    worst = worst.max((g[ch] as f64 - want[ch] * 65535.0).abs());
+                    let (got, want) = (g[ch] as f64, want[ch] * 65535.0);
+                    // (At code 0 the stage's last power is infinitely steep: where a channel of the
+                    // widest curve, hundreds of times white beside it, comes to rest a hair to either
+                    // side of the least light the curve has a code for, single precision gives 0 and
+                    // double a fraction of a 10-bit code. Two such blacks are one.)
+                    if got.max(want) >= 64.0 {
+                        worst = worst.max((got - want).abs());
+                    }
                 }
                 assert_eq!(g[3], 40000, "alpha passes through");
             }
-            eprintln!("LUT {with_lut}, {picture:?}: worst {worst:.2} / 65535");
-            assert!(worst <= 8.0, "LUT {with_lut}, {picture:?}: {worst} / 65535 from the arithmetic");
+            eprintln!("{name}, LUT {with_lut}, {picture:?}: worst {worst:.2} / 65535");
+            failed |= worst > TOLERANCE;
+        }
+        assert!(!failed, "a case above is more than {TOLERANCE} / 65535 from the arithmetic");
+    }
+
+    /// The 8-bit stack (the preview's) takes the same stage through each
+    /// curve's 8-bit pipeline: against the arithmetic on the 8-bit codes,
+    /// within one code of 255.
+    #[test]
+    fn the_stage_at_8_bits_is_this_arithmetic_too() {
+        let dev = crate::gpu::Device::new().expect("device");
+        let (w, h) = (256u32, 32u32);
+        let mut px = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let (r, g, b) = if y == 0 { (x, x, x) } else { (x, 255 - x, (x * 7 + y * 37) & 255) };
+                px.extend_from_slice(&[r as u8, g as u8, b as u8, 255]);
+            }
+        }
+        let src = dev.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("log_display_test_src8"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        dev.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &src, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            &px,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
+        let (ilog_lut, hlg_lut) = (x6_lut(), hlg_lut());
+        for (name, coding, lut) in [
+            ("I-Log", SceneCoding::INSTA360_ILOG, Some(&ilog_lut)),
+            ("HLG", SceneCoding::HLG_BT2020, Some(&hlg_lut)),
+            ("Film", SceneCoding::BLACKMAGIC_FILM_GEN5, None),
+        ] {
+            let stage = coding.display(Primaries::P3);
+            let plan = crate::gpu::ColorStackPlan { lut: lut.map(|l| (l.clone(), 1.0)), log_display: Some(stage), ..Default::default() };
+            let neutral = neutral_table(plan.lut.as_ref().map(|(l, k)| (l, *k)));
+            // The recorded 8-bit stack, through the one entry whose result can be read back: it stores B, G, R.
+            let frame = dev.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("log_display_test_frame8"),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            dev.apply_color_stack_to_eye_bgra(&src, &frame, w, h, &plan).expect("stack");
+            let got = dev.read_texture_rgb8(&frame, w, h).expect("readback");
+            assert_eq!(got.len(), (w * h * 3) as usize, "{name}: one triple a pixel");
+            let mut worst = 0.0f64;
+            for (g, c) in got.chunks_exact(3).zip(px.chunks_exact(4)) {
+                let want = stage.apply(&neutral, [c[0] as f64 / 255.0, c[1] as f64 / 255.0, c[2] as f64 / 255.0]);
+                for ch in 0..3 {
+                    worst = worst.max((g[2 - ch] as f64 - want[ch] * 255.0).abs());
+                }
+            }
+            eprintln!("{name} at 8 bits: worst {worst:.2} / 255");
+            assert!(worst <= 1.0, "{name}: {worst} / 255 from the arithmetic");
         }
     }
 }

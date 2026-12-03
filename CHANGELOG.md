@@ -310,11 +310,26 @@ picture, the order of the eyes and the stabilization were right with the
   as the LUT renders it, so the picture keeps the LUT's tones; its colours
   are the scene's as the camera's primaries state them, and not the LUT's
   own treatment of colour (Insta360's LUT keeps a bright blue sky a little
-  deeper and more violet). Every other clip keeps the colours of its
-  Rec.709 picture. The preview's window is shown as Display P3 while the
-  proof is on screen, so the proof shows those colours on a P3 screen;
-  the app's own coloured controls are a little more saturated meanwhile.
-  A snapshot of the proof carries the Display P3 profile.
+  deeper and more violet). Two more cameras' clips are rendered the same
+  way, each by what its maker publishes. A QooCam 3 Ultra clip recorded in
+  the camera's HDR mode is Hybrid Log-Gamma in BT.2020 primaries (ITU-R
+  BT.2100). A Blackmagic RAW clip is taken by the gamma and gamut the
+  Blackmagic RAW section decodes it to, where that is a log gamma:
+  Blackmagic Design Film of colour science generation 5 in the camera's
+  own gamut (the clip as it is shot; Blackmagic's "Generation 5 Color
+  Science"), or DaVinci Intermediate in DaVinci Wide Gamut, and either
+  curve in the Rec.709, Rec.2020 or DCI-P3 D65 gamut. The tones are those
+  of the clip's LUT as before: the built-in HLG one, the Blackmagic clip's
+  own "Film to Extended Video". Under a gamma that is itself a rendering
+  for a display (Video, Extended Video, the editable one a tone control
+  switches to) a Blackmagic clip keeps its Rec.709 picture. Every other
+  clip keeps the colours of its Rec.709 picture too: a GoPro GP-Log clip
+  and an Osmo 360 D-Log M clip, whose makers publish a LUT and not what
+  the codes hold. The HDR section says which of the two the loaded clip
+  is. The preview's window is shown as Display P3 while the proof is on
+  screen, so the proof shows those colours on a P3 screen; the app's own
+  coloured controls are a little more saturated meanwhile. A snapshot of
+  the proof carries the Display P3 profile.
 - **How the highlights are made.** The clip is graded as ever; the last
   step then takes the finished SDR picture, leaves everything under half
   of white (in light) alone, and spreads what is above it upward until

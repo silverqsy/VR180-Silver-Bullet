@@ -7347,7 +7347,8 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
         about as far from the LUT as the next (10 to 12 codes mean), so
         the one the raw development already uses was taken.
       - **Every other clip**: its Rec.709 picture, as before
-        (`HdrOut::source` = `Rec709`).
+        (`HdrOut::source` = `Rec709`). (Two more cameras' clips go the
+        I-Log clip's way since: "More cameras in P3" below.)
       - **The HDR stage** takes the picture's primaries
         (`HdrOut::source`) and writes P3 for a file (the identity from
         a P3 picture) or the window's primaries for a proof
@@ -7378,20 +7379,142 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
         the colour. On that street in sun 0.05 % of the I-Log picture
         and 5 % of the raw one lie outside Rec.709. Tests: pipeline
         351, gui 103.
-      - **Not done.** Not seen in the window: the Display P3 tag, the
-        proof in it, the controls' colours meanwhile. Not seen on a
+      - **Not done.** The proof in the Display P3 window was looked at
+        the same day and judged good; nothing of it is known from a
         headset. The stored lists were not run again (with the switch
-        off no stage here is in a plan). Other log clips (D-Log M,
-        GP-Log) keep their LUT's Rec.709. A colour beyond P3 is cut off
+        off no stage here is in a plan). A colour beyond P3 is cut off
         at P3's, channel by channel. Windows has not compiled it.
+    - **More cameras in P3 (2026-12-02, the same day).** Asked once the
+      proof had been looked at: the same for the other cameras. What
+      decides it for a camera is whether its maker has published BOTH
+      the curve its codes hold light by and the primaries of that light.
+      - **The stage takes any such clip.** `vr180_core::SceneCurve`
+        (`Log(LogCurve)` | `Hlg`), `LogCurve::BLACKMAGIC_FILM_GEN5` and
+        `DAVINCI_INTERMEDIATE`; `log_display::SceneCoding { curve,
+        primaries }` with `INSTA360_ILOG`, `HLG_BT2020`,
+        `BLACKMAGIC_FILM_GEN5`, `DAVINCI_INTERMEDIATE` and
+        `SceneCoding::blackmagic(gen, gamma, gamut)`; `LogDisplay::curve`
+        is a `SceneCurve`. The toe-and-logarithm curves share
+        `log_display.wgsl`, whose text did not change (the I-Log stage's
+        compiled arithmetic is what was checked on frames). Hybrid
+        Log-Gamma is a VARIANT of it, `gpu::log_display_hlg_wgsl`: the
+        file's `decode` and `encode` replaced by
+        `shaders/log_display_hlg.wgsl`'s (the anchor must be found
+        exactly once), its two pipelines made when the first HLG clip is
+        rendered (`Device::log_display_hlg`, `_16`: `OnceLock`). HLG has
+        no code under black: a channel the picture's primaries cannot
+        hold is code 0.
+      - **`Settings::scene_coding`** (never saved; on the copy a worker
+        or an export gets), from `clip_info::scene_coding(kind, x6, hlg,
+        braw)`: an I-Log clip; a QooCam clip whose stream is tagged
+        `arib-std-b67` (`ClipInfo::hlg`, `BatchItem::hlg`,
+        `ClipFacts::hlg`: the probe's flag, kept now); a Blackmagic RAW
+        clip by the generation, gamma and gamut IN EFFECT
+        (`BrawColorParams::effective_*` over the probe's colour block; a
+        list entry asks the probe every reader of the clip shares).
+        `build_color_stack` puts the stage in the plan for any of them.
+        `ilog_source` stays what the ETTR recovery and the tone stage go
+        by.
+      - **Blackmagic RAW: which decodes.** Film of generation 5 and
+        DaVinci Intermediate (one curve in every generation), in the
+        gamuts "Blackmagic Design" (generation 5 only), "DaVinci Wide
+        Gamut", "Rec.709", "Rec.2020" and "DCI-P3 D65". Generation 4's
+        Film and gamut are a camera's own curve and primaries: not
+        taken. A gamma that is a rendering for a display (Video,
+        Extended Video, Custom: what a tone control of the section
+        switches to) is no published curve of scene light, and the
+        clip's LUT is off under it anyway: such a clip keeps its Rec.709
+        picture, and the HDR section says which a clip is
+        (`HDR_COLOUR_WIDE` / `HDR_COLOUR_REC709` in the one note's
+        place: `draw_hdr_section(.., wide)`).
+      - **Checked against the SDK itself** (one frame of a PYXIS 12K
+        clip at 16 bits, decoded by the helper under each setting). The
+        SDK's Film decode is the published curve of its own "Linear"
+        decode (mean 1.3 of 65535, median 0.6). Its Linear decodes in
+        the Rec.709, P3 and Rec.2020 gamuts are one matrix on its
+        Linear in the camera's gamut, the matrix the published primaries
+        give (largest term apart 0.0003). Its OWN Film in DCI-P3 D65 is
+        curve(matrix · decode(Film as shot)): 0.65 of 65535 at the
+        mean, 2 at the 99th percentile, also where a channel is under
+        zero (the SDK runs the toe on below black too). DaVinci
+        Intermediate under generations 5 and 6 likewise (1.5; the
+        gamut's matrix to 0.00007). The paper's white for the camera's
+        gamut is D65 written (0.3127170, 0.3290312): taken as the D65 of
+        the other sets, so a grey stays a grey (the matrices differ in
+        the fourth decimal).
+      - **`Xy::to_xyz` could not hold a chromaticity under the x axis**:
+        it clamped `y` at 1e-9, and the blue of Blackmagic's and of
+        DaVinci's wide gamut lies at y < 0. It keeps the sign now
+        (nothing else passes such a value), and the published matrices
+        to XYZ are a test.
+      - **On frames** (10 bits, the harness: `X6_P3` takes
+        `X6_KIND=kandao` and `=braw` now). The P3 picture against the
+        arithmetic on the clip's own codes: QooCam median 1.6 of a
+        10-bit code (mean by channel under 0.1), Blackmagic 1.8 (0.1);
+        the HDR picture against the stage on it 1.2 and 1.0; near-grey
+        pixels against the LUT's picture 1.0 and 0.0. Into Rec.709
+        against the LUT's picture (the look's difference): QooCam median
+        5.1 and 28 at the 95th percentile, the stage's picture a fifth
+        more colourful (the built-in HLG LUT renders on luminance for a
+        2.4 display and draws what leaves Rec.709 toward grey);
+        Blackmagic 2.2 and 19, a tenth more colourful, green a little
+        lower. Of four plain ways of putting a colour through the
+        neutral curve (largest and smallest channel; each channel; one
+        gain from the luminance; one from the largest channel) none is
+        the HLG LUT's (means 8 to 10 codes) and the first two are
+        nearest Blackmagic's (3 codes); a gain from the luminance leaves
+        a bright saturated colour above white. The stage's one way was
+        kept. Both scenes hold next to nothing beyond Rec.709 (0.01 %
+        and 0.00 % of the picture).
+      - **As files.** Each sample exported as HDR through
+        `App::build_export_cfg` and `wrap_immersive` (the QooCam's lens
+        frame at 3840 a side, the PYXIS's at 6144): the stage in the
+        plan, `colr` (12, 16, 1), Main 10, valid to Apple's validator.
+      - **Not taken: GoPro GP-Log and Osmo 360 D-Log M.**
+        - GoPro publishes a curve and BT.2020 primaries for GP-Log2 on
+          its newer cameras. For GP-Log the base, 400, is stated; the
+          primaries are not. GoPro's "Technical" GP-Log to Rec.709 LUT
+          IS a curve and a matrix, to the five decimals of its file:
+          `out = M · OETF709((400^v − 1) / 399)`, M = [1734, −622, −88;
+          −194, 1558, −340; 48, −694, 1670] / 1024 (rows sum to 1). The
+          matrix comes AFTER the display curve, so it is no conversion
+          of scene light between primaries, and no matrix in linear
+          light fits the LUT (0.05 of the output off at the mean). Its
+          values run from −0.69 to 1.69: what Rec.709 cannot hold is
+          there until it is clipped. A clip says it is GP-Log in its
+          settings (`PTCL` = `LOG`). **Such a clip's `pc` tag is
+          truthful** (item 14): 3 to 7 % of a MAX2 GP-Log frame's luma
+          lies under code 64, in a smooth run down to 0, while the app
+          expands `.360` as video range on every path (those shadows
+          are black, anything above code 940 white). That decision, for
+          both platforms together, comes before a P3 picture for GoPro.
+        - DJI publishes a curve and primaries for D-Log (its cinema
+          cameras) and none for D-Log M: a LUT only, and that LUT is a
+          look (next to its grey axis a matrix 0.5 to 1.2 times as far
+          from the identity as BT.2020 → Rec.709, by the level). An OSV
+          is tagged Rec.709. Nothing to go by.
+      - **Not done.** Nothing of these two cameras' P3 pictures seen in
+        the window or on a headset. A Blackmagic clip under a video
+        gamma, or with its tone curve edited, keeps Rec.709: the SDK's
+        picture in a P3 gamut is not the same look (asked for Extended
+        Video in "DCI-P3 D65" or "Rec.709" the SDK writes a picture a
+        third or a half more colourful than in the camera's gamut, the
+        one that look is made for). A QooCam HLG clip is more colourful
+        with the switch on than off (above). The stored lists: the tone
+        cases (19 lines) and the kinds' exports (46) as stored with the
+        switch off; the others not run again. Tests: core 65, braw 6,
+        fisheye 93, pipeline 354, gui 104. Windows has not compiled it:
+        shared code (one new shader file, a field on the list's
+        entries), no Windows-gated code touched.
     - **Not done.** The proof's brightness is relative: the screen's
       white stands for 108 nits whatever the screen is set to. How the
       headset shows an SDR file's SHADOWS is not measured: the 2.2 curve
       was read at half signal only, so under a few nits "the SDR export
       as the headset shows it" is taken on trust. Nothing marks a
       clipped highlight (the proof shows it flat, at the screen's
-      white). Blackmagic RAW, QooCam and generic side-by-side clips take the
-      same stage and encoder path and were not run. The rate of a
+      white). Generic side-by-side clips take the same stage and encoder
+      path and were not run (a Blackmagic RAW and a QooCam clip were:
+      "More cameras in P3"). The rate of a
       13120 × 6560 export is that of the SDR one (1.5 frames a second
       from enhanced frames).
     - **WINDOWS.** The stage, the settings and the tests are shared code

@@ -94,6 +94,7 @@ fn settings_for(path: &Path) -> anyhow::Result<Settings> {
     }
     // VR180_PROBE_ILOG=1: the clip is I-Log footage (what the app works out from the file), so ETTR recovery applies.
     s.ilog_source = switch("VR180_PROBE_ILOG").as_deref() == Some("1");
+    s.scene_coding = s.ilog_source.then_some(vr180_pipeline::log_display::SceneCoding::INSTA360_ILOG);
     // A raw take: VR180_PROBE_RAWDEV=<exposure>,<contrast>,<highlights>,<shadows>,<whites>,<blacks>; VR180_PROBE_WB=<kelvin>,<tint>.
     s.raw_source = kind.is_raw_video();
     s.raw_camera = s.raw_source.then(|| vr180_pipeline::x6_raw::camera_at(path));

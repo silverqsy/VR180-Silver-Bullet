@@ -480,6 +480,15 @@ pub struct Settings {
     /// worker gets, from what the clip's file says; never persisted.
     #[serde(skip)]
     pub ilog_source: bool,
+    /// How the clip's codes hold the scene's light, where its file says how
+    /// it was recorded and the camera's maker has published that coding
+    /// (`vr180_pipeline::log_display::SceneCoding`: an I-Log clip, a QooCam
+    /// clip recorded as HLG, a Blackmagic RAW clip decoded to a log gamma).
+    /// A clip rendered as HDR has its picture made in P3 by it. Only ever
+    /// set on the copy a worker or an export gets, from the clip; never
+    /// persisted.
+    #[serde(skip)]
+    pub scene_coding: Option<vr180_pipeline::log_display::SceneCoding>,
     /// The clip can be written as an Apple Immersive Video file, so `hdr`
     /// applies to it ([`hdr_possible`]). Only ever set on the copy a worker
     /// or an export gets, from the clip's kind; never persisted.
@@ -643,6 +652,7 @@ impl Default for Settings {
             preview_eye_right: false,
             single_eye: false,
             ilog_source: false,
+            scene_coding: None,
             hdr_source: false,
             hdr_window_p3: false,
             raw: Default::default(),
@@ -1026,9 +1036,11 @@ impl Settings {
         // The primaries the picture is rendered in. A clip rendered as HDR
         // is written in P3, and where its source holds colours beyond
         // Rec.709 its picture is made in P3 from the start: a raw clip's
-        // development ends in P3, and an I-Log clip is rendered by its own
-        // curve and primaries where its LUT would end in Rec.709 (below).
-        // Every other clip's picture is Rec.709's, HDR or not.
+        // development ends in P3, and a clip whose camera's own coding is
+        // known (`scene_coding`: I-Log, HLG, Blackmagic's log gammas) is
+        // rendered by that curve and those primaries where its LUT would
+        // end in Rec.709 (below). Every other clip's picture is Rec.709's,
+        // HDR or not.
         use vr180_pipeline::raw_color::Primaries;
         let wide = self.hdr_on() && !self.still_dng_mode;
         let mut picture = Primaries::Rec709;
@@ -1073,13 +1085,13 @@ impl Settings {
                 plan.lut = Some((lut, self.lut_intensity.clamp(0.0, 1.0)));
             }
         }
-        // An I-Log clip rendered as HDR: its codes are taken to the scene's
-        // light by the camera's published curve, from its BT.2020 primaries
-        // to P3, and rendered with the LUT's neutral curve, in the LUT's
-        // place (`vr180_pipeline::log_display`). The LUT stays in the plan
-        // for that curve; it is not run.
-        if wide && self.ilog_source && !self.raw_source {
-            plan.log_display = Some(vr180_pipeline::log_display::LogDisplay::ilog(Primaries::P3));
+        // A clip of a known coding rendered as HDR: its codes are taken to
+        // the scene's light by the camera's published curve, from its
+        // primaries to P3, and rendered with the LUT's neutral curve, in
+        // the LUT's place (`vr180_pipeline::log_display`). The LUT stays in
+        // the plan for that curve; it is not run.
+        if let (true, false, Some(coding)) = (wide, self.raw_source, self.scene_coding) {
+            plan.log_display = Some(coding.display(Primaries::P3));
             picture = Primaries::P3;
         }
         plan.sharpen = vr180_pipeline::gpu::SharpenParams {

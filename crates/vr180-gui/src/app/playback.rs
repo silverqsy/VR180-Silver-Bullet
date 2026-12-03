@@ -905,6 +905,7 @@ impl App {
     pub(super) fn worker_settings(&self) -> Settings {
         let mut s = if self.clip_single_eye() { self.settings.for_single_eye() } else { self.settings.clone() };
         s.ilog_source = self.clip.as_ref().is_some_and(|c| c.ilog());
+        s.scene_coding = self.clip.as_ref().and_then(|c| c.scene_coding(&self.settings.braw_color));
         s.hdr_source = self.clip_takes_hdr();
         s.hdr_window_p3 = self.proof_in_p3();
         s.raw_source = self.clip.as_ref().is_some_and(|c| c.source_kind.is_raw_video());

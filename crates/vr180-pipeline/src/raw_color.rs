@@ -42,9 +42,12 @@ impl Xy {
     pub const D50: Xy = Xy { x: 0.3457, y: 0.3585 };
     pub const D65: Xy = Xy { x: 0.3127, y: 0.3290 };
 
-    /// XYZ of this chromaticity at Y = 1.
+    /// XYZ of this chromaticity at Y = 1. A chromaticity under the x axis
+    /// keeps its sign (its X and Z are then negative): the blue of some
+    /// wide sets of primaries lies there, and [`rgb_to_xyz`] scales each
+    /// primary by what the white needs of it, which is then negative too.
     pub fn to_xyz(self) -> [f64; 3] {
-        let y = self.y.max(1e-9);
+        let y = if self.y < 0.0 { self.y.min(-1e-9) } else { self.y.max(1e-9) };
         [self.x / y, 1.0, (1.0 - self.x - self.y) / y]
     }
 

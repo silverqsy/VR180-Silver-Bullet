@@ -2,7 +2,7 @@ use super::{join_mismatch_text, tr_zh, App, BatchItem, BatchStatus, ExportCodec,
 use crate::decoder::{hdr_possible, AudioFormat, FisheyeOutputMode, Settings};
 use vr180_pipeline::fisheye_export::{AudioTrack, FisheyeExportProjection, LensFrameOut};
 use vr180_pipeline::hdr_out::{HdrOut, HdrTarget};
-use vr180_pipeline::log_display::LogDisplay;
+use vr180_pipeline::log_display::{LogDisplay, SceneCoding};
 use vr180_pipeline::raw_color::Primaries;
 use vr180_pipeline::SourceKind;
 
@@ -12,7 +12,7 @@ fn item(source_kind: SourceKind, settings: Settings) -> BatchItem {
         fps: 29.97, duration_sec: 10.0, source_kind,
         fisheye_eye_w: 3840, fisheye_eye_h: 3840, width: 3840, height: 3840,
         settings,
-        status: BatchStatus::Idle, selected: false, x6: None, raw_one_lens: false, raw_frame: None, four_channel_sound: false, take: None, upside_down: None, offline: None, before_take: None, copy: None, take_failed: None, stand_in: None,
+        status: BatchStatus::Idle, selected: false, x6: None, raw_one_lens: false, raw_frame: None, four_channel_sound: false, hlg: false, take: None, upside_down: None, offline: None, before_take: None, copy: None, take_failed: None, stand_in: None,
     }
 }
 
@@ -114,9 +114,11 @@ fn an_hdr_clip_is_exported_as_its_lens_frame_in_pq() {
 
 /// A clip rendered as HDR is written in P3, and its picture is made in P3
 /// where its source holds colours beyond Rec.709: a raw clip's development
-/// ends in P3, an I-Log clip is rendered by its own curve and primaries in
-/// its LUT's place. Every other clip's picture is Rec.709's, and so is any
-/// clip's with the switch off or in an export that is not the HDR file.
+/// ends in P3, and a clip whose camera's coding is published (I-Log, a
+/// QooCam's HLG, Blackmagic RAW in a log gamma) is rendered by that curve
+/// and those primaries in its LUT's place. Every other clip's picture is
+/// Rec.709's, and so is any clip's with the switch off or in an export that
+/// is not the HDR file.
 #[test]
 fn an_hdr_clips_picture_is_in_p3_where_its_source_holds_more() {
     if !cfg!(target_os = "macos") {
@@ -144,8 +146,20 @@ fn an_hdr_clips_picture_is_in_p3_where_its_source_holds_more() {
     let plain = BatchItem { x6: Some(X6ClipInfo { window: None, ilog: Some(false), paraxial_native: 2086.97, single_lens: false, single_eye: false }), ..item(SourceKind::Insta360Insv, hdr(64.0)) };
     assert_eq!((source(&plan(&plain)), plan(&plain).log_display), (Some(Primaries::Rec709), None));
 
-    // Other cameras: the picture their LUT or their file gives, Rec.709's.
-    for kind in [SourceKind::DjiOsv, SourceKind::GoProEac] {
+    // A QooCam clip recorded as HLG: that curve and BT.2020 primaries, into P3, with its LUT's
+    // neutral curve. Its other mode is a Rec.709 picture as it is.
+    let hlg_lut = "<builtin:hlg-bt2020-rec709>";
+    let hlg = plan(&BatchItem { hlg: true, ..item(SourceKind::KandaoQoocam, Settings { lut_path: hlg_lut.into(), ..hdr(64.0) }) });
+    assert_eq!((source(&hlg), hlg.log_display), (Some(Primaries::P3), Some(SceneCoding::HLG_BT2020.display(Primaries::P3))));
+    assert!(hlg.lut.is_some());
+    let hlg_off = plan(&BatchItem { hlg: true, ..item(SourceKind::KandaoQoocam, Settings { lut_path: hlg_lut.into(), ..Default::default() }) });
+    assert!(hlg_off.log_display.is_none() && hlg_off.hdr.is_none() && hlg_off.lut.is_some());
+    let sdr = plan(&item(SourceKind::KandaoQoocam, hdr(64.0)));
+    assert_eq!((source(&sdr), sdr.log_display), (Some(Primaries::Rec709), None));
+
+    // Other cameras: the picture their LUT or their file gives, Rec.709's. (A Blackmagic RAW
+    // clip whose file is not there to say how it decodes is one of them: see the next test.)
+    for kind in [SourceKind::DjiOsv, SourceKind::GoProEac, SourceKind::BlackmagicRaw] {
         let p = plan(&item(kind, hdr(64.0)));
         assert_eq!((source(&p), p.log_display), (Some(Primaries::Rec709), None), "{kind:?}");
     }
@@ -162,6 +176,60 @@ fn an_hdr_clips_picture_is_in_p3_where_its_source_holds_more() {
     assert_eq!(file.color_stack.raw_develop.map(|d| d.output), Some(Primaries::P3));
     let frames = export(&item(SourceKind::X6Raw, hdr(64.0)), &ExportOptions { raw_dng_sequence: true, ..Default::default() });
     assert_eq!((frames.color_stack.raw_develop.map(|d| d.output), frames.color_stack.hdr, frames.color_stack.log_display), (Some(Primaries::Rec709), None, None));
+}
+
+/// A Blackmagic RAW clip is decoded by the SDK as the Color panel's own
+/// section says: its picture is made in P3 while that is a log gamma in a
+/// gamut whose curve and primaries Blackmagic has published (the clip as it
+/// was shot, in generation 5: Film in the camera's gamut), and not under a
+/// gamma that is a rendering for a display, where the clip's own LUT is off
+/// too.
+#[test]
+fn a_blackmagic_clip_is_in_p3_under_a_log_gamma() {
+    use vr180_braw::{BrawColorInfo, BrawColorParams, CUSTOM_GAMMA};
+    let offer = |gamma: &str, gamut: &str, gammas: &str, gamuts: &str| {
+        format!(r#"{{"gamma": "{gamma}", "gamma_list": [{gammas}], "gamut": "{gamut}", "gamut_list": [{gamuts}], "tone_presets": {{}}}}"#)
+    };
+    let blackmagic = r#""Blackmagic Design Film", "Blackmagic Design Extended Video", "Blackmagic Design Custom", "Rec.709", "DaVinci Intermediate""#;
+    let gamuts = r#""Blackmagic Design", "Rec.709", "Rec.2020", "DCI-P3 D65", "DaVinci Wide Gamut""#;
+    let info: BrawColorInfo = serde_json::from_str(&format!(
+        r#"{{"color_science_gen": 5, "color_science_gen_list": [4, 5, 6],
+            "gamma": "Blackmagic Design Film", "gamma_list": [{blackmagic}], "gamut": "Blackmagic Design", "gamut_list": [{gamuts}],
+            "contrast": [1, 0.002, 1.998], "saturation": [1, 0, 4], "midpoint": [0.5, 0, 1], "highlights": [1, 0, 1.998],
+            "shadows": [1, 0.002, 2], "black_level": [0, -1, 1], "white_level": [1, 0, 2],
+            "video_black_level": 0, "highlight_recovery": 0, "gamut_compression": 0,
+            "wb_kelvin": [5600, 2000, 50000], "wb_tint": [10, -150, 150], "exposure": [0, -5, 5], "iso": 800,
+            "gens": {{"4": {four}, "5": {five}, "6": {six}}}}}"#,
+        four = offer("Blackmagic Design Film", "Blackmagic Design", blackmagic, gamuts),
+        five = offer("Blackmagic Design Film", "Blackmagic Design", blackmagic, gamuts),
+        six = offer("DaVinci Intermediate", "DaVinci Wide Gamut", r#""Rec.709", "DaVinci Intermediate""#, r#""Rec.709", "Rec.2020", "DCI-P3 D65", "DaVinci Wide Gamut""#),
+    )).expect("the probe's colour block");
+    let coding = |chosen: &BrawColorParams| super::scene_coding(SourceKind::BlackmagicRaw, None, false, Some((&info, chosen)));
+
+    // As shot.
+    assert_eq!(coding(&BrawColorParams::default()), Some(SceneCoding::BLACKMAGIC_FILM_GEN5));
+    // Film decoded into a gamut of standard primaries: the same curve over those.
+    let in_2020 = coding(&BrawColorParams { gamut: Some("Rec.2020".into()), ..Default::default() }).expect("Film in Rec.2020");
+    assert_eq!((in_2020.curve, in_2020.primaries), (SceneCoding::BLACKMAGIC_FILM_GEN5.curve, SceneCoding::HLG_BT2020.primaries));
+    // A gamma that is a rendering for a display (a tone control moved makes it the editable one).
+    for gamma in ["Blackmagic Design Extended Video", CUSTOM_GAMMA, "Rec.709"] {
+        assert_eq!(coding(&BrawColorParams { gamma: Some(gamma.into()), ..Default::default() }), None, "{gamma}");
+    }
+    // Generation 6 decodes the clip to DaVinci Intermediate in DaVinci Wide Gamut, whatever gamma was chosen before...
+    assert_eq!(coding(&BrawColorParams { color_science_gen: Some(6), ..Default::default() }), Some(SceneCoding::DAVINCI_INTERMEDIATE));
+    assert_eq!(coding(&BrawColorParams { color_science_gen: Some(6), gamma: Some("Blackmagic Design Film".into()), ..Default::default() }), Some(SceneCoding::DAVINCI_INTERMEDIATE));
+    // ...and generation 4's Film and gamut are another curve and other primaries: not known here.
+    assert_eq!(coding(&BrawColorParams { color_science_gen: Some(4), ..Default::default() }), None);
+    // The SDK's word is needed: without the probe's colour block the clip is rendered as it comes.
+    assert_eq!(super::scene_coding(SourceKind::BlackmagicRaw, None, false, None), None);
+
+    // The plan of such a clip: the stage in the LUT's place, into P3.
+    if cfg!(target_os = "macos") {
+        let s = Settings { hdr_source: true, scene_coding: coding(&BrawColorParams::default()), ..hdr(64.0) };
+        let plan = s.build_color_stack();
+        assert_eq!(plan.log_display, Some(SceneCoding::BLACKMAGIC_FILM_GEN5.display(Primaries::P3)));
+        assert_eq!(plan.hdr.map(|stage| stage.source), Some(Primaries::P3));
+    }
 }
 
 /// The file an HDR clip is written as, and the part that is written first.
@@ -202,6 +270,7 @@ fn a_joined_file_is_all_hdr_or_not_at_all() {
 fn what_the_switch_says_is_said_in_both_languages() {
     for text in [
         "HDR (Apple Vision Pro)", super::HDR_LABEL, super::HDR_HOVER, super::HDR_WHITE_HOVER, super::HDR_NOTE, super::HDR_NOT_THIS_CLIP,
+        super::HDR_COLOUR_WIDE, super::HDR_COLOUR_REC709,
         super::HDR_NEEDS_SYSTEM, super::HDR_FORMAT_NOTE, "White level (nits)", "Room above white:", "Reset white level",
     ] {
         assert_ne!(tr_zh(text), text, "{text}");

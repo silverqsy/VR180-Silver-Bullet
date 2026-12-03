@@ -946,6 +946,7 @@ impl App {
             eac_cal_dim: meta.eac_cal_dim,
             foa_audio: meta.foa_audio,
             quad_audio: meta.quad_audio,
+            hlg: meta.hlg,
             braw_color: meta.braw_color.map(std::sync::Arc::new),
             braw_lut: meta.braw_lut.clone(),
             x6: meta.x6,

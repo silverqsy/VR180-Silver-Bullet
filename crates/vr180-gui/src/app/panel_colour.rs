@@ -110,6 +110,9 @@ impl App {
         // written as, and whether this system writes that file.
         let hdr_clip = self.clip_takes_hdr();
         let hdr_file = hdr_clip && vr180_pipeline::join::immersive_available();
+        // ...and whether its picture is made in P3 (the settings in effect
+        // say so for a Blackmagic RAW clip: one frame behind a change here).
+        let hdr_wide = is_raw || self.clip.as_ref().is_some_and(|c| c.scene_coding(&self.settings.braw_color).is_some());
         let s = &mut self.settings;
         // A grade saved with the white balance there was (two sliders on the
         // picture after the LUT) has it moved into the one there is.
@@ -118,7 +121,7 @@ impl App {
         // HDR output for Apple Vision Pro, ahead of the grade: it says what
         // the grade is made for. On a Mac, for a video clip.
         if cfg!(target_os = "macos") && kind.is_some() && !is_still {
-            draw_hdr_section(ui, s, hdr_clip, hdr_file);
+            draw_hdr_section(ui, s, hdr_clip, hdr_file, hdr_wide);
             ui.separator();
         }
 
@@ -474,8 +477,9 @@ pub(super) fn draw_balance_sliders(ui: &mut egui::Ui, tone: &mut vr180_pipeline:
 /// Pro's range (`vr180_pipeline::hdr_out`) and its white level. `possible`:
 /// the clip can be exported that way; `writable`: and this system writes
 /// the file it is exported as. The switch is shown either way, and says why
-/// when it cannot be used.
-pub(super) fn draw_hdr_section(ui: &mut egui::Ui, s: &mut crate::decoder::Settings, possible: bool, writable: bool) {
+/// when it cannot be used. `wide`: the clip's picture is made in P3 (it
+/// says which of the two the clip is).
+pub(super) fn draw_hdr_section(ui: &mut egui::Ui, s: &mut crate::decoder::Settings, possible: bool, writable: bool, wide: bool) {
     use vr180_pipeline::hdr_out::{PEAK_NITS, SDR_WHITE_NITS, WHITE_NITS_RANGE};
     ui.label(RichText::new(tr("HDR (Apple Vision Pro)")).strong());
     let usable = possible && writable;
@@ -495,7 +499,7 @@ pub(super) fn draw_hdr_section(ui: &mut egui::Ui, s: &mut crate::decoder::Settin
         }
     });
     ui.label(RichText::new(tr(HDR_NOTE)).small().color(Color32::GRAY));
-    ui.label(RichText::new(tr(HDR_COLOUR_NOTE)).small().color(Color32::GRAY));
+    ui.label(RichText::new(tr(if wide { HDR_COLOUR_WIDE } else { HDR_COLOUR_REC709 })).small().color(Color32::GRAY));
 }
 
 /// The tone controls of a clip that is not raw: the six a raw clip has in

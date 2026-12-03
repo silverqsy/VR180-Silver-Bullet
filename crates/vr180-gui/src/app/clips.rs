@@ -31,6 +31,8 @@ pub(super) struct BatchItem {
     /// The clip has four-channel sound a spatial track can be made of
     /// ([`four_channel_sound`]).
     pub(super) four_channel_sound: bool,
+    /// The clip's stream is Hybrid Log-Gamma (a QooCam's HDR mode).
+    pub(super) hlg: bool,
     /// A raw take's own size, and what it says of itself as an archive copy.
     pub(super) take: Option<TakeFacts>,
     /// Which way up the camera was, where the clip's accelerometer says
@@ -100,6 +102,7 @@ pub(super) struct ClipFacts {
     pub(super) raw_one_lens: bool,
     pub(super) raw_frame: Option<RawFrame>,
     pub(super) four_channel_sound: bool,
+    pub(super) hlg: bool,
     pub(super) take: Option<TakeFacts>,
     pub(super) upside_down: Option<bool>,
 }
@@ -206,6 +209,7 @@ impl ClipFacts {
             raw_one_lens: raw_take_of_one_lens(source_kind, path),
             raw_frame: RawFrame::read(source_kind, path),
             four_channel_sound: four_channel_sound(source_kind, path),
+            hlg: probe.hlg,
             take: TakeFacts::read(source_kind, path),
             upside_down: mounted_upside_down(source_kind, path),
         })
@@ -230,6 +234,7 @@ impl BatchItem {
             raw_one_lens: false,
             raw_frame: None,
             four_channel_sound: false,
+            hlg: false,
             take: None,
             upside_down: None,
             offline: Some(OfflineClip { token, looking: true, file: clip.file.clone(), segments: clip.segments.clone(), base }),
@@ -267,6 +272,7 @@ impl BatchItem {
         self.raw_one_lens = facts.raw_one_lens;
         self.raw_frame = facts.raw_frame;
         self.four_channel_sound = facts.four_channel_sound;
+        self.hlg = facts.hlg;
         self.take = facts.take;
         self.upside_down = facts.upside_down;
         self.offline = None;
@@ -309,6 +315,17 @@ impl BatchItem {
         takes_ilog(self.source_kind, self.x6.as_ref())
     }
 
+    /// How the clip's codes hold the scene, where that is known (see
+    /// [`scene_coding`]). What the SDK says of a Blackmagic RAW clip is the
+    /// probe every reader of the clip shares (read once in a run of the
+    /// app, when the clip joined the list).
+    pub(super) fn scene_coding(&self) -> Option<vr180_pipeline::log_display::SceneCoding> {
+        let braw = (self.source_kind == vr180_pipeline::SourceKind::BlackmagicRaw)
+            .then(|| vr180_braw::BrawInfo::probe(&self.path).ok().and_then(|info| info.color))
+            .flatten();
+        scene_coding(self.source_kind, self.x6.as_ref(), self.hlg, braw.as_ref().map(|info| (info, &self.settings.braw_color)))
+    }
+
     /// The settings bucket this entry belongs to (see
     /// `App::settings_class_key`): "Apply settings to all" stays inside it.
     pub(super) fn settings_class(&self) -> &'static str {
@@ -321,6 +338,7 @@ impl BatchItem {
     pub(super) fn export_settings(&self) -> crate::decoder::Settings {
         let mut s = if self.single_eye() { self.settings.for_single_eye() } else { self.settings.clone() };
         s.ilog_source = self.ilog();
+        s.scene_coding = self.scene_coding();
         s.hdr_source = crate::decoder::hdr_possible(self.source_kind, &self.settings, self.single_eye());
         s.raw_source = self.source_kind.is_raw_video();
         s.raw_camera = s.raw_source.then(|| vr180_pipeline::x6_raw::camera_at(&self.path));
@@ -608,6 +626,7 @@ impl App {
                 raw_one_lens,
                 raw_frame,
                 four_channel_sound,
+                hlg: facts.hlg,
                 take,
                 upside_down,
                 offline: None,

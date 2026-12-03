@@ -692,7 +692,7 @@ fn apply_to_all_stays_within_a_settings_class() {
         fps: 29.97, duration_sec: 10.0, source_kind,
         fisheye_eye_w: 3840, fisheye_eye_h: 3840, width: 3840, height: 3840,
         settings: Default::default(),
-        status: BatchStatus::Idle, selected: false, x6, raw_one_lens: false, raw_frame: None, four_channel_sound: false, take: None, upside_down: None, offline: None, before_take: None, copy: None, take_failed: None, stand_in: None,
+        status: BatchStatus::Idle, selected: false, x6, raw_one_lens: false, raw_frame: None, four_channel_sound: false, hlg: false, take: None, upside_down: None, offline: None, before_take: None, copy: None, take_failed: None, stand_in: None,
     };
     let x6 = |single_eye| Some(X6ClipInfo { window: None, ilog: Some(true), paraxial_native: 2086.97, single_lens: single_eye, single_eye });
     let two = item(SourceKind::Insta360Insv, x6(false));

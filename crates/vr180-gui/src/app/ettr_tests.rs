@@ -13,7 +13,7 @@ fn item(source_kind: SourceKind, x6: Option<X6ClipInfo>, ettr_stops: f32) -> Bat
         fps: 29.97, duration_sec: 10.0, source_kind,
         fisheye_eye_w: 3840, fisheye_eye_h: 3840, width: 3840, height: 3840,
         settings: Settings { ettr_stops, ..Default::default() },
-        status: BatchStatus::Idle, selected: false, x6, raw_one_lens: false, raw_frame: None, four_channel_sound: false, take: None, upside_down: None, offline: None, before_take: None, copy: None, take_failed: None, stand_in: None,
+        status: BatchStatus::Idle, selected: false, x6, raw_one_lens: false, raw_frame: None, four_channel_sound: false, hlg: false, take: None, upside_down: None, offline: None, before_take: None, copy: None, take_failed: None, stand_in: None,
     }
 }
 

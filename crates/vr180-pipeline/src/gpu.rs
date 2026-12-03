@@ -120,6 +120,10 @@ pub struct Device {
     /// LUT's place (8/16-bit).
     log_display: PerPixelPipeline,
     log_display_16: PerPixelPipeline,
+    /// The same stage for a Hybrid Log-Gamma clip ([`log_display_hlg_wgsl`]),
+    /// made when the first such clip is rendered (8/16-bit).
+    log_display_hlg: std::sync::OnceLock<PerPixelPipeline>,
+    log_display_hlg_16: std::sync::OnceLock<PerPixelPipeline>,
     gaussian_blur: GaussianBlur1dPipeline,
     sharpen_combine: SharpenCombinePipeline,
     mid_detail_combine: MidDetailCombinePipeline,
@@ -478,6 +482,8 @@ impl Device {
             log_exposure, log_exposure_16,
             hdr_out, hdr_out_16,
             log_display, log_display_16,
+            log_display_hlg: std::sync::OnceLock::new(),
+            log_display_hlg_16: std::sync::OnceLock::new(),
             gaussian_blur, sharpen_combine, mid_detail_combine, downsample_4x,
             gaussian_blur_16, sharpen_combine_16,
             mid_detail_combine_16, downsample_4x_16,
@@ -2144,6 +2150,31 @@ const EYE_OFFSET_APPLY_WGSL: &str = include_str!("shaders/eye_offset_apply.wgsl"
 const LOG_EXPOSURE_WGSL: &str = include_str!("shaders/log_exposure.wgsl");
 const HDR_OUT_WGSL: &str = include_str!("shaders/hdr_out.wgsl");
 const LOG_DISPLAY_WGSL: &str = include_str!("shaders/log_display.wgsl");
+const LOG_DISPLAY_HLG_WGSL: &str = include_str!("shaders/log_display_hlg.wgsl");
+
+/// `log_display.wgsl` for a Hybrid Log-Gamma clip: its curve (the functions
+/// `decode` and `encode`, a straight toe and a logarithm) replaced by
+/// HLG's (`log_display_hlg.wgsl`). A variant, not a branch in the kernel:
+/// the source of the stage every other log clip takes, and so its compiled
+/// arithmetic, stays exactly as it was. The splice must find its anchor
+/// exactly once: an edit to the kernel that moves it fails here (and in the
+/// test that renders an HLG clip), not in a silently wrong picture.
+fn log_display_hlg_wgsl() -> String {
+    const CURVE: &str = "fn decode(c: vec3<f32>) -> vec3<f32> {
+    let toe = (c - vec3<f32>(u.toe.y)) / u.toe.x;
+    let lg = exp((c - vec3<f32>(u.lg.y)) * (LN_10 / u.lg.x)) - vec3<f32>(u.lg.z);
+    return select(lg, toe, c < vec3<f32>(u.toe.w));
+}
+
+fn encode(x: vec3<f32>) -> vec3<f32> {
+    let toe = x * u.toe.x + vec3<f32>(u.toe.y);
+    let lg = vec3<f32>(u.lg.y) + log(max(x + vec3<f32>(u.lg.z), vec3<f32>(1e-6))) * (u.lg.x / LN_10);
+    return select(lg, toe, x <= vec3<f32>(u.toe.z));
+}
+";
+    assert_eq!(LOG_DISPLAY_WGSL.matches(CURVE).count(), 1, "log_display.wgsl: its curve is not where the HLG variant replaces it");
+    LOG_DISPLAY_WGSL.replace(CURVE, LOG_DISPLAY_HLG_WGSL)
+}
 const GAUSSIAN_BLUR_1D_WGSL: &str = include_str!("shaders/gaussian_blur_1d.wgsl");
 const SHARPEN_COMBINE_WGSL: &str = include_str!("shaders/sharpen_combine.wgsl");
 const MID_DETAIL_COMBINE_WGSL: &str = include_str!("shaders/mid_detail_combine.wgsl");
@@ -6203,7 +6234,16 @@ impl Device {
         lut: Option<(&vr180_core::color::Cube3DLut, f32)>,
         wide: bool,
     ) {
-        let pipeline = if wide { &self.log_display_16 } else { &self.log_display };
+        let pipeline = match (stage.curve, wide) {
+            (vr180_core::SceneCurve::Log(_), false) => &self.log_display,
+            (vr180_core::SceneCurve::Log(_), true) => &self.log_display_16,
+            (vr180_core::SceneCurve::Hlg, false) => self.log_display_hlg.get_or_init(|| PerPixelPipeline::create(
+                &self.device, "log_display_hlg", &log_display_hlg_wgsl(), crate::log_display::UNIFORM_BYTES)),
+            (vr180_core::SceneCurve::Hlg, true) => self.log_display_hlg_16.get_or_init(|| PerPixelPipeline::create_16bit(
+                &self.device, "log_display_hlg_16",
+                &log_display_hlg_wgsl().replace("rgba8unorm, write", "rgba16unorm, write"),
+                crate::log_display::UNIFORM_BYTES)),
+        };
         let data = stage.uniform_data(&crate::log_display::neutral_table(lut));
         let uni = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("log_display_u"),

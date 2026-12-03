@@ -18,7 +18,7 @@ fn entry(path: &str, kind: SourceKind, selected: bool, archive: Option<bool>, st
     BatchItem {
         path: path.into(), fps: 30.0, duration_sec: 120.0, source_kind: kind,
         fisheye_eye_w: 5760, fisheye_eye_h: 5760, width: 5760, height: 5760,
-        settings: Settings::default(), status, selected, x6: None, raw_one_lens: false, raw_frame: None, four_channel_sound: false,
+        settings: Settings::default(), status, selected, x6: None, raw_one_lens: false, raw_frame: None, four_channel_sound: false, hlg: false,
         take: kind.is_raw_video().then(|| TakeFacts { capture_bytes: 96_000_000_000, archive: archive.map(note), outside: 0.163 }),
         upside_down: None, offline: None, before_take: None, copy: None, take_failed: None, stand_in: None,
     }

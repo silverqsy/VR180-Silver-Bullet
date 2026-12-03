@@ -10,6 +10,32 @@ pub(super) fn takes_ilog(kind: vr180_pipeline::SourceKind, x6: Option<&X6ClipInf
     kind == vr180_pipeline::SourceKind::Insta360Insv && x6.map_or(true, |x| x.ilog != Some(false))
 }
 
+/// How a clip's codes hold the scene's light, where its file says how it
+/// was recorded and the camera's maker has published that coding: an
+/// Insta360 I-Log clip, a QooCam clip whose stream is Hybrid Log-Gamma
+/// (`hlg`), and a Blackmagic RAW clip decoded to a log gamma in a gamut
+/// whose curve and primaries are published (`braw`: what the SDK says of
+/// the clip, and the overrides chosen on top). A clip rendered as HDR has
+/// its picture made in P3 by it (`Settings::scene_coding`); any other
+/// clip's is its Rec.709 one.
+pub(super) fn scene_coding(
+    kind: vr180_pipeline::SourceKind,
+    x6: Option<&X6ClipInfo>,
+    hlg: bool,
+    braw: Option<(&vr180_braw::BrawColorInfo, &vr180_braw::BrawColorParams)>,
+) -> Option<vr180_pipeline::log_display::SceneCoding> {
+    use vr180_pipeline::log_display::SceneCoding;
+    use vr180_pipeline::SourceKind as K;
+    match kind {
+        K::Insta360Insv if takes_ilog(kind, x6) => Some(SceneCoding::INSTA360_ILOG),
+        K::KandaoQoocam if hlg => Some(SceneCoding::HLG_BT2020),
+        K::BlackmagicRaw => braw.and_then(|(info, chosen)| {
+            SceneCoding::blackmagic(chosen.effective_gen(info), chosen.effective_gamma(info), chosen.effective_gamut(info))
+        }),
+        _ => None,
+    }
+}
+
 /// What an Insta360 X6 clip's trailer says about how it was recorded.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct X6ClipInfo {
@@ -95,6 +121,8 @@ pub(super) struct ClipInfo {
     /// Kandao QooCam with its 4-channel microphone track (mixed to stereo
     /// for playback and export — `audio::QuadEncoder`).
     pub(super) quad_audio: bool,
+    /// The stream is Hybrid Log-Gamma (the QooCam's HDR mode).
+    pub(super) hlg: bool,
     /// Blackmagic RAW: the SDK's colour processing as shot (values, ranges,
     /// lists) for the Color panel's Blackmagic RAW section.
     pub(super) braw_color: Option<std::sync::Arc<vr180_braw::BrawColorInfo>>,
@@ -140,6 +168,12 @@ impl ClipInfo {
     /// The clip is taken as Insta360 I-Log (see [`takes_ilog`]).
     pub(super) fn ilog(&self) -> bool {
         takes_ilog(self.source_kind, self.x6.as_ref())
+    }
+
+    /// How the clip's codes hold the scene, where that is known (see
+    /// [`scene_coding`]); `braw`: the Blackmagic RAW settings in effect.
+    pub(super) fn scene_coding(&self, braw: &vr180_braw::BrawColorParams) -> Option<vr180_pipeline::log_display::SceneCoding> {
+        scene_coding(self.source_kind, self.x6.as_ref(), self.hlg, self.braw_color.as_deref().map(|info| (info, braw)))
     }
 
     /// Stream geometry of an X6 clip under `view` (`None` for other

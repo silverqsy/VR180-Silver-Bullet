@@ -211,6 +211,36 @@ impl LogCurve {
         log_bias: 0.01,
     };
 
+    /// Blackmagic Design Film, colour science generation 5, from
+    /// Blackmagic's "Generation 5 Color Science" (2021):
+    /// `A·ln(x + B) + C` above a straight toe `D·x + E` that ends at 0.005.
+    /// Black is code 0.0925, an 18 % grey 0.3836 (the midpoint the
+    /// Blackmagic RAW SDK states for this gamma) and code 1.0 is 223× the
+    /// 100 % white.
+    pub const BLACKMAGIC_FILM_GEN5: LogCurve = LogCurve {
+        lin_slope: 8.283605932402494,
+        lin_offset: 0.09246575342465753,
+        lin_cut: 0.005,
+        code_cut: 0.13388378308667,
+        log_scale: 0.08692876065491224 * std::f64::consts::LN_10,
+        log_offset: 0.5300133392291939,
+        log_bias: 0.005494072432257808,
+    };
+
+    /// DaVinci Intermediate, from Blackmagic's "Wide Gamut Intermediate
+    /// DaVinci Resolve" (2020): `C·(log2(x + A) + B)` above a straight toe
+    /// `M·x` through zero. An 18 % grey is code 0.336 and code 1.0 is 100×
+    /// the 100 % white.
+    pub const DAVINCI_INTERMEDIATE: LogCurve = LogCurve {
+        lin_slope: 10.44426855,
+        lin_offset: 0.0,
+        lin_cut: 0.00262409,
+        code_cut: 0.02740668,
+        log_scale: 0.07329248 / std::f64::consts::LOG10_2,
+        log_offset: 0.07329248 * 7.0,
+        log_bias: 0.0075,
+    };
+
     /// Scene-linear value to code.
     pub fn encode(&self, x: f64) -> f64 {
         if x <= self.lin_cut {
@@ -238,9 +268,50 @@ impl LogCurve {
     }
 }
 
+/// The curve a clip's codes hold the scene's light in, of either of the two
+/// forms the cameras here record.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SceneCurve {
+    /// A straight toe joined to a logarithm.
+    Log(LogCurve),
+    /// Hybrid Log-Gamma (ITU-R BT.2100): a square root joined to a
+    /// logarithm. No light is code 0, the light at the two pieces' joint
+    /// (a twelfth of the peak) is code 0.5 and the peak, 1.0, is code 1.
+    Hlg,
+}
+
+impl SceneCurve {
+    /// BT.2100's constants `a`, `b` = 1 − 4a and `c` = 0.5 − a·ln(4a).
+    pub const HLG_A: f64 = 0.17883277;
+    pub const HLG_B: f64 = 0.28466892;
+    pub const HLG_C: f64 = 0.55991073;
+    /// The light where HLG's square root ends, and its code.
+    pub const HLG_CUT: f64 = 1.0 / 12.0;
+    pub const HLG_CODE_CUT: f64 = 0.5;
+
+    /// Scene-linear value to code. HLG has no code under black: light
+    /// below zero is code 0.
+    pub fn encode(&self, x: f64) -> f64 {
+        match self {
+            SceneCurve::Log(curve) => curve.encode(x),
+            SceneCurve::Hlg if x <= Self::HLG_CUT => (3.0 * x.max(0.0)).sqrt(),
+            SceneCurve::Hlg => Self::HLG_A * (12.0 * x - Self::HLG_B).ln() + Self::HLG_C,
+        }
+    }
+
+    /// Code to scene-linear value.
+    pub fn decode(&self, u: f64) -> f64 {
+        match self {
+            SceneCurve::Log(curve) => curve.decode(u),
+            SceneCurve::Hlg if u <= Self::HLG_CODE_CUT => u.max(0.0) * u.max(0.0) / 3.0,
+            SceneCurve::Hlg => (((u - Self::HLG_C) / Self::HLG_A).exp() + Self::HLG_B) / 12.0,
+        }
+    }
+}
+
 #[cfg(test)]
 mod log_curve_tests {
-    use super::LogCurve;
+    use super::{LogCurve, SceneCurve};
 
     const C: LogCurve = LogCurve::INSTA360_ILOG;
 
@@ -307,6 +378,67 @@ mod log_curve_tests {
                 prev = v;
             }
         }
+    }
+
+    /// Blackmagic's two published curves: the points their papers and the
+    /// Blackmagic RAW SDK state, the two pieces of each meeting in value
+    /// and in slope, and decoding undoing encoding.
+    #[test]
+    fn the_blackmagic_curves_are_the_published_ones() {
+        let film = LogCurve::BLACKMAGIC_FILM_GEN5;
+        // An 18 % grey: the midpoint the SDK states for its Film gamma.
+        assert!((film.encode(0.18) - 0.383562).abs() < 1e-6, "{}", film.encode(0.18));
+        assert_eq!(film.encode(0.0), 0.09246575342465753);
+        // The paper writes a natural logarithm: A ln(x + B) + C.
+        let paper = |x: f64| 0.08692876065491224 * (x + 0.005494072432257808).ln() + 0.5300133392291939;
+        for x in [0.005, 0.18, 1.0, 40.0, 222.0] {
+            assert!((film.encode(x) - paper(x)).abs() < 1e-12, "{x}: {} for {}", film.encode(x), paper(x));
+        }
+        assert!((film.decode(1.0) - 222.86).abs() < 0.01, "code 1 is {} times white", film.decode(1.0));
+        let di = LogCurve::DAVINCI_INTERMEDIATE;
+        // C (log2(x + A) + B): an 18 % grey and 100 times white.
+        assert!((di.encode(0.18) - 0.336043).abs() < 1e-6, "{}", di.encode(0.18));
+        assert!((di.encode(100.0) - 1.0).abs() < 1e-6, "{}", di.encode(100.0));
+        assert_eq!(di.encode(0.0), 0.0);
+        for (name, c) in [("Film", film), ("Intermediate", di)] {
+            let below = c.lin_slope * c.lin_cut + c.lin_offset;
+            let above = c.log_offset + c.log_scale * (c.lin_cut + c.log_bias).log10();
+            assert!((below - above).abs() < 1e-6 && (below - c.code_cut).abs() < 1e-6, "{name}: {below} vs {above}, stated {}", c.code_cut);
+            let log_slope = c.log_scale / (std::f64::consts::LN_10 * (c.lin_cut + c.log_bias));
+            assert!((log_slope / c.lin_slope - 1.0).abs() < 1e-5, "{name}: {log_slope} vs {}", c.lin_slope);
+            for i in 0..=2000 {
+                let u = i as f64 / 2000.0;
+                assert!((c.encode(c.decode(u)) - u).abs() < 1e-6, "{name}, u = {u}");
+            }
+        }
+    }
+
+    /// Hybrid Log-Gamma as BT.2100 writes it: black, the joint of its two
+    /// pieces and the peak; the reference white of BT.2408 (75 % signal is
+    /// 26.5 % of the peak's light); the pieces meeting in value and slope.
+    #[test]
+    fn hlg_is_bt2100s() {
+        let hlg = SceneCurve::Hlg;
+        assert_eq!(hlg.encode(0.0), 0.0);
+        assert!((hlg.encode(1.0 / 12.0) - 0.5).abs() < 1e-12);
+        // (The constants are given to eight decimals.)
+        assert!((hlg.encode(1.0) - 1.0).abs() < 1e-7, "{}", hlg.encode(1.0));
+        assert!((hlg.decode(0.75) - 0.265).abs() < 5e-4, "{}", hlg.decode(0.75));
+        assert!((SceneCurve::HLG_B - (1.0 - 4.0 * SceneCurve::HLG_A)).abs() < 1e-8);
+        assert!((SceneCurve::HLG_C - (0.5 - SceneCurve::HLG_A * (4.0 * SceneCurve::HLG_A).ln())).abs() < 1e-8);
+        let (x, d) = (SceneCurve::HLG_CUT, 1e-7);
+        assert!((hlg.encode(x + d) - hlg.encode(x - d)).abs() < 1e-6, "one value at the joint");
+        let (below, above) = ((hlg.encode(x) - hlg.encode(x - d)) / d, (hlg.encode(x + 2.0 * d) - hlg.encode(x + d)) / d);
+        assert!((below - 3.0).abs() < 1e-3 && (above - 3.0).abs() < 1e-3, "slopes {below} and {above}");
+        for i in 0..=2000 {
+            let u = i as f64 / 2000.0;
+            assert!((hlg.encode(hlg.decode(u)) - u).abs() < 1e-7, "u = {u}");
+        }
+        // Light under zero has no code of its own.
+        assert_eq!(hlg.encode(-0.01), 0.0);
+        // The other form is the curve it wraps.
+        let ilog = SceneCurve::Log(C);
+        assert_eq!((ilog.encode(0.18), ilog.decode(0.5)), (C.encode(0.18), C.decode(0.5)));
     }
 }
 
