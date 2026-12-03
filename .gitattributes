@@ -1,0 +1,6 @@
+# Shader sources keep bare line feeds in every checkout. They are compiled in
+# with include_str!, which hands over the file as the checkout wrote it, and
+# the variants of a kernel are made by splicing its text on anchors of several
+# lines written with "\n" (crates/vr180-pipeline/src/gpu.rs): with line endings
+# converted (core.autocrlf) no such anchor is found.
+*.wgsl text eol=lf
