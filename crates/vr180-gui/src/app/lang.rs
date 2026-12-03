@@ -37,8 +37,8 @@ pub(super) const HDR_NOTE: &str = "The preview is a proof on this screen: the he
 /// What the HDR section says of the loaded clip's colours: its picture is
 /// made in P3 (`HDR_COLOUR_WIDE`), or it is the clip's Rec.709 picture
 /// (`HDR_COLOUR_REC709`).
-pub(super) const HDR_COLOUR_WIDE: &str = "Colours: this clip's picture is made in P3, which the file is written in, from what the camera records: a raw clip is developed into P3; an I-Log, HLG or Blackmagic log clip is rendered by the curve and primaries its maker has published (its LUT then gives the tones only). What lies beyond Rec.709 is kept. This window is shown as Display P3 while the proof is on screen.";
-pub(super) const HDR_COLOUR_REC709: &str = "Colours: this clip keeps the colours of its Rec.709 picture in the P3 file. A picture is made in P3 where the camera's maker has published what the clip holds: a raw clip, an I-Log clip, a QooCam HLG clip, a Blackmagic RAW clip in its Film or DaVinci Intermediate gamma. This window is shown as Display P3 while the proof is on screen.";
+pub(super) const HDR_COLOUR_WIDE: &str = "Colours: this clip's picture is made in P3, which the file is written in, from what the camera records: a raw clip is developed into P3; an I-Log, HLG or Blackmagic log clip is rendered by the curve and primaries its maker has published, a GoPro MAX2 GP-Log clip by GoPro's own rendering of GP-Log (the clip's LUT then gives the tones only). What lies beyond Rec.709 is kept. This window is shown as Display P3 while the proof is on screen.";
+pub(super) const HDR_COLOUR_REC709: &str = "Colours: this clip keeps the colours of its Rec.709 picture in the P3 file. A picture is made in P3 where the camera's maker has published what the clip holds: a raw clip, an I-Log clip, a QooCam HLG clip, a Blackmagic RAW clip in its Film or DaVinci Intermediate gamma, a GoPro MAX2 clip in GP-Log. This window is shown as Display P3 while the proof is on screen.";
 pub(super) const HDR_NOT_THIS_CLIP: &str = "This clip cannot be exported as HDR. An HDR picture reaches the headset in an Apple Immersive Video file, which is two eyes drawn through the camera's lens: not a one-eye clip, and not a file that is already VR180.";
 /// What the Export format window says of a clip that is exported as HDR.
 pub(super) const HDR_FORMAT_NOTE: &str = "HDR is on for this clip (Color panel): it is exported as an Apple Immersive Video file (.aivu) of its Lens Space view, as 10-bit H.265, whatever view and codec are chosen. The sizes below are that file's.";
@@ -450,8 +450,8 @@ pub(super) fn tr_zh(en: &'static str) -> &'static str {
         HDR_HOVER => "按 Apple Vision Pro 的亮度范围渲染素材。头显把普通（SDR）文件的白显示在约 64 尼特，最高能到 108 尼特：打开后，画面的高光会用上这段余量，更暗的部分保持和 SDR 导出一致。素材随后导出为 Apple Immersive Video 文件（.aivu），只有这种文件里的 HDR 画面会被头显按原样显示。",
         HDR_WHITE_HOVER => "提亮高光之前，头显把画面的白显示在多亮。64：中间调和 SDR 导出一样亮，高光在其上有四分之三档的余量。更低：画面整体更暗，高光余量更大。108：没有余量，等于把 SDR 画面按头显的最高亮度显示。",
         HDR_NOTE => "预览是这块屏幕上的打样：头显的最高亮度对应屏幕的白，所以这里看起来比关闭 HDR 时暗，高光与白之间的关系和头显里一致。导出为 Apple Immersive Video 文件（.aivu）：素材的镜头空间视图，10 位 H.265。",
-        HDR_COLOUR_WIDE => "颜色：这个素材的画面直接在 P3 里生成，文件也以 P3 写入，依据是相机记录的内容：raw 素材显影到 P3；I-Log、HLG 和 Blackmagic 的 log 素材按厂商公布的曲线和色域渲染（此时 LUT 只决定影调）。Rec.709 以外的颜色得以保留。打样在屏幕上时，这个窗口按 Display P3 显示。",
-        HDR_COLOUR_REC709 => "颜色：这个素材在 P3 文件里保持其 Rec.709 画面的颜色。只有厂商公布了素材内容定义的才会在 P3 里生成画面：raw 素材、I-Log 素材、QooCam 的 HLG 素材、处于 Film 或 DaVinci Intermediate 伽马的 Blackmagic RAW 素材。打样在屏幕上时，这个窗口按 Display P3 显示。",
+        HDR_COLOUR_WIDE => "颜色：这个素材的画面直接在 P3 里生成，文件也以 P3 写入，依据是相机记录的内容：raw 素材显影到 P3；I-Log、HLG 和 Blackmagic 的 log 素材按厂商公布的曲线和色域渲染，GoPro MAX2 的 GP-Log 素材按 GoPro 自己对 GP-Log 的还原方式渲染（此时 LUT 只决定影调）。Rec.709 以外的颜色得以保留。打样在屏幕上时，这个窗口按 Display P3 显示。",
+        HDR_COLOUR_REC709 => "颜色：这个素材在 P3 文件里保持其 Rec.709 画面的颜色。只有厂商公布了素材内容定义的才会在 P3 里生成画面：raw 素材、I-Log 素材、QooCam 的 HLG 素材、处于 Film 或 DaVinci Intermediate 伽马的 Blackmagic RAW 素材、GoPro MAX2 的 GP-Log 素材。打样在屏幕上时，这个窗口按 Display P3 显示。",
         HDR_NOT_THIS_CLIP => "这个素材无法导出为 HDR。HDR 画面要放在 Apple Immersive Video 文件里才能到达头显，这种文件需要通过相机镜头成像的两只眼：单眼素材和本身已经是 VR180 的文件不行。",
         HDR_FORMAT_NOTE => "当前素材开启了 HDR（调色面板）：它会导出为 Apple Immersive Video 文件（.aivu），内容是镜头空间视图，10 位 H.265，不受所选视图和编码的影响。下面的尺寸就是这个文件的尺寸。",
         HDR_NEEDS_SYSTEM => "HDR 输出需要 macOS 26 或更高版本：写 Apple Immersive Video 文件用到的系统框架在更早的系统上没有。",

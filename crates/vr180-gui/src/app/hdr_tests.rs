@@ -158,7 +158,8 @@ fn an_hdr_clips_picture_is_in_p3_where_its_source_holds_more() {
     assert_eq!((source(&sdr), sdr.log_display), (Some(Primaries::Rec709), None));
 
     // Other cameras: the picture their LUT or their file gives, Rec.709's. (A Blackmagic RAW
-    // clip whose file is not there to say how it decodes is one of them: see the next test.)
+    // clip or a GoPro clip whose file is not there to say how it was recorded is one of them:
+    // see the next two tests.)
     for kind in [SourceKind::DjiOsv, SourceKind::GoProEac, SourceKind::BlackmagicRaw] {
         let p = plan(&item(kind, hdr(64.0)));
         assert_eq!((source(&p), p.log_display), (Some(Primaries::Rec709), None), "{kind:?}");
@@ -204,7 +205,7 @@ fn a_blackmagic_clip_is_in_p3_under_a_log_gamma() {
         five = offer("Blackmagic Design Film", "Blackmagic Design", blackmagic, gamuts),
         six = offer("DaVinci Intermediate", "DaVinci Wide Gamut", r#""Rec.709", "DaVinci Intermediate""#, r#""Rec.709", "Rec.2020", "DCI-P3 D65", "DaVinci Wide Gamut""#),
     )).expect("the probe's colour block");
-    let coding = |chosen: &BrawColorParams| super::scene_coding(SourceKind::BlackmagicRaw, None, false, Some((&info, chosen)));
+    let coding = |chosen: &BrawColorParams| super::scene_coding(SourceKind::BlackmagicRaw, None, false, Some((&info, chosen)), None);
 
     // As shot.
     assert_eq!(coding(&BrawColorParams::default()), Some(SceneCoding::BLACKMAGIC_FILM_GEN5));
@@ -221,13 +222,59 @@ fn a_blackmagic_clip_is_in_p3_under_a_log_gamma() {
     // ...and generation 4's Film and gamut are another curve and other primaries: not known here.
     assert_eq!(coding(&BrawColorParams { color_science_gen: Some(4), ..Default::default() }), None);
     // The SDK's word is needed: without the probe's colour block the clip is rendered as it comes.
-    assert_eq!(super::scene_coding(SourceKind::BlackmagicRaw, None, false, None), None);
+    assert_eq!(super::scene_coding(SourceKind::BlackmagicRaw, None, false, None, None), None);
 
     // The plan of such a clip: the stage in the LUT's place, into P3.
     if cfg!(target_os = "macos") {
         let s = Settings { hdr_source: true, scene_coding: coding(&BrawColorParams::default()), ..hdr(64.0) };
         let plan = s.build_color_stack();
         assert_eq!(plan.log_display, Some(SceneCoding::BLACKMAGIC_FILM_GEN5.display(Primaries::P3)));
+        assert_eq!(plan.hdr.map(|stage| stage.source), Some(Primaries::P3));
+    }
+}
+
+/// A GoPro clip says in its settings block which camera recorded it and in
+/// which colour profile: GP-Log of a MAX2 has its picture made in P3 by
+/// GoPro's own rendering of it, and any other GoPro clip keeps its Rec.709
+/// picture.
+#[test]
+fn a_gopro_clip_is_in_p3_when_it_is_gp_log_of_a_max2() {
+    // A settings record of characters: the key, 'c', one byte each, the count, the text padded with zeros.
+    fn record(key: &[u8; 4], text: &str, len: usize) -> Vec<u8> {
+        let mut r = key.to_vec();
+        r.extend_from_slice(&[b'c', 1, 0, len as u8]);
+        r.extend_from_slice(text.as_bytes());
+        r.resize(8 + len, 0);
+        r
+    }
+    let dir = std::env::temp_dir().join(format!("vr180-gopro-coding-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a folder");
+    let file = |name: &str, camera: &str, profile: &str| {
+        let path = dir.join(name);
+        let mut bytes = vec![0u8; 4096];
+        bytes.extend(record(b"MINF", camera, 30));
+        bytes.extend(record(b"PTCL", profile, 8));
+        bytes.extend_from_slice(&[0u8; 512]);
+        std::fs::write(&path, bytes).expect("a file");
+        path
+    };
+    let coding = |path: &std::path::Path| super::scene_coding(SourceKind::GoProEac, None, false, None, Some(path));
+    let log = file("log.360", "MAX2", "LOG");
+    assert_eq!(coding(&log), Some(SceneCoding::GOPRO_MAX2_GP_LOG));
+    assert_eq!(coding(&file("flat.360", "MAX2", "FLAT")), None);
+    assert_eq!(coding(&file("other.360", "HERO13 Black", "LOG")), None);
+    assert_eq!(coding(&dir.join("not there.360")), None);
+    assert_eq!(super::scene_coding(SourceKind::GoProEac, None, false, None, None), None);
+    // The file's word belongs to GoPro's files: another kind of clip is not asked.
+    assert_eq!(super::scene_coding(SourceKind::DjiOsv, None, false, None, Some(&log)), None);
+    std::fs::remove_dir_all(&dir).expect("the folder removed");
+
+    // The plan of such a clip: the stage in the LUT's place, into P3, with GoPro's matrix.
+    if cfg!(target_os = "macos") {
+        let s = Settings { hdr_source: true, scene_coding: Some(SceneCoding::GOPRO_MAX2_GP_LOG), ..hdr(64.0) };
+        let plan = s.build_color_stack();
+        assert_eq!(plan.log_display, Some(SceneCoding::GOPRO_MAX2_GP_LOG.display(Primaries::P3)));
+        assert_eq!(plan.log_display.and_then(|stage| stage.coded), Some(vr180_pipeline::log_display::GOPRO_MAX2_TECHNICAL));
         assert_eq!(plan.hdr.map(|stage| stage.source), Some(Primaries::P3));
     }
 }

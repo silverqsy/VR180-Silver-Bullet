@@ -174,6 +174,47 @@ pub fn lookup_srot_s(
     Ok(find_srot_ms(&tail).map(|ms| ms / 1000.0))
 }
 
+/// A text setting of a GoPro recording: a record of characters under `key`
+/// in the settings block GoPro writes in `moov/udta/GPMF`, which lies in the
+/// file's tail (the last two megabytes are read: the block is followed by
+/// the tracks' tables, half a megabyte for a ten-gigabyte chapter). `PTCL`
+/// is the colour profile (`LOG` = GP-Log), `MINF` the camera (`MAX2`).
+/// `None` when the file has no such record there.
+pub fn lookup_text_setting(path: &Path, key: &[u8; 4]) -> std::io::Result<Option<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    const TAIL_SIZE: u64 = 2 * 1024 * 1024;
+    let mut f = std::fs::File::open(path)?;
+    let file_size = f.metadata()?.len();
+    let read_size = TAIL_SIZE.min(file_size);
+    f.seek(SeekFrom::Start(file_size - read_size))?;
+    let mut tail = vec![0u8; read_size as usize];
+    f.read_exact(&mut tail)?;
+    Ok(find_text_setting(&tail, key))
+}
+
+/// [`lookup_text_setting`] on bytes: the first record under `key` whose
+/// type is characters (`c`, one byte each) and whose text is printable.
+pub fn find_text_setting(data: &[u8], key: &[u8; 4]) -> Option<String> {
+    let mut idx = 0usize;
+    while let Some(found) = find_subslice(&data[idx.min(data.len())..], key) {
+        let pos = idx + found;
+        idx = pos + 1;
+        if pos + 8 > data.len() {
+            return None;
+        }
+        let (type_char, size) = (data[pos + 4], data[pos + 5] as usize);
+        let count = u16::from_be_bytes([data[pos + 6], data[pos + 7]]) as usize;
+        if type_char != b'c' || size != 1 || count == 0 || count > 255 || pos + 8 + count > data.len() {
+            continue;
+        }
+        let text: Vec<u8> = data[pos + 8..pos + 8 + count].iter().copied().take_while(|b| *b != 0).collect();
+        if !text.is_empty() && text.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+            return Some(String::from_utf8_lossy(&text).into_owned());
+        }
+    }
+    None
+}
+
 /// Parse GEOC from raw tail bytes. Returns `None` if no `GEOC` marker
 /// is found. Public to make unit testing easy without touching disk.
 pub fn parse_geoc_bytes(tail: &[u8]) -> Option<Geoc> {
@@ -358,6 +399,21 @@ mod tests {
         assert!((b.klns[2] - 30.0).abs() < 1e-9);
         // BACK has no CTRX/CTRY → defaults to 0.
         assert_eq!(b.ctrx, 0.0);
+    }
+
+    /// A text setting is read from its record, and bytes that merely spell
+    /// the key are passed over.
+    #[test]
+    fn a_text_setting_is_read_from_its_record() {
+        let mut data = b"....PTCLxxxxPTCL".to_vec();           // the key's letters, no record
+        data.extend_from_slice(&[b'f', 4, 0, 1, 0, 0, 0, 0]);     // a record of another type
+        data.extend_from_slice(b"MINFc\x01\x00\x1eMAX2");
+        data.extend_from_slice(&[0u8; 26]);
+        data.extend_from_slice(b"PTCLc\x01\x00\x08LOG\0\0\0\0\0tail");
+        assert_eq!(find_text_setting(&data, b"PTCL").as_deref(), Some("LOG"));
+        assert_eq!(find_text_setting(&data, b"MINF").as_deref(), Some("MAX2"));
+        assert_eq!(find_text_setting(&data, b"PTWB"), None);
+        assert_eq!(find_text_setting(b"PTCLc\x01\x00", b"PTCL"), None);
     }
 
     #[test]

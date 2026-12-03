@@ -124,6 +124,12 @@ pub struct Device {
     /// made when the first such clip is rendered (8/16-bit).
     log_display_hlg: std::sync::OnceLock<PerPixelPipeline>,
     log_display_hlg_16: std::sync::OnceLock<PerPixelPipeline>,
+    /// The same stage for a clip whose light goes through its maker's
+    /// matrix on Rec.709 codes first ([`log_display_coded_wgsl`]: GoPro
+    /// GP-Log), made when the first such clip is rendered, with the matrix
+    /// its kernel holds (8/16-bit).
+    log_display_coded: std::sync::OnceLock<(crate::raw_color::M3, PerPixelPipeline)>,
+    log_display_coded_16: std::sync::OnceLock<(crate::raw_color::M3, PerPixelPipeline)>,
     gaussian_blur: GaussianBlur1dPipeline,
     sharpen_combine: SharpenCombinePipeline,
     mid_detail_combine: MidDetailCombinePipeline,
@@ -484,6 +490,8 @@ impl Device {
             log_display, log_display_16,
             log_display_hlg: std::sync::OnceLock::new(),
             log_display_hlg_16: std::sync::OnceLock::new(),
+            log_display_coded: std::sync::OnceLock::new(),
+            log_display_coded_16: std::sync::OnceLock::new(),
             gaussian_blur, sharpen_combine, mid_detail_combine, downsample_4x,
             gaussian_blur_16, sharpen_combine_16,
             mid_detail_combine_16, downsample_4x_16,
@@ -2174,6 +2182,29 @@ fn encode(x: vec3<f32>) -> vec3<f32> {
 ";
     assert_eq!(LOG_DISPLAY_WGSL.matches(CURVE).count(), 1, "log_display.wgsl: its curve is not where the HLG variant replaces it");
     LOG_DISPLAY_WGSL.replace(CURVE, LOG_DISPLAY_HLG_WGSL)
+}
+
+const LOG_DISPLAY_CODED_WGSL: &str = include_str!("shaders/log_display_coded.wgsl");
+
+/// `log_display.wgsl` for a clip whose maker renders it by a matrix on
+/// Rec.709 codes (`log_display::maker_light`; GoPro GP-Log): the scene's
+/// light goes through that step ahead of the matrix to the picture's
+/// primaries. A variant like HLG's, for the same reason, and each of its two
+/// anchors must be found exactly once. The matrix `m` is written into the
+/// kernel as constants: the numbers the Rust side computes with.
+fn log_display_coded_wgsl(m: &crate::raw_color::M3) -> String {
+    const TO_PICTURE: &str = "    let x = vec3<f32>(dot(u.to_picture_r.xyz, scene), dot(u.to_picture_g.xyz, scene), dot(u.to_picture_b.xyz, scene));\n";
+    const MAIN: &str = "@compute @workgroup_size(8, 8, 1)\nfn main(";
+    assert_eq!(LOG_DISPLAY_WGSL.matches(TO_PICTURE).count(), 1, "log_display.wgsl: its matrix is not where the coded variant goes ahead of it");
+    assert_eq!(LOG_DISPLAY_WGSL.matches(MAIN).count(), 1, "log_display.wgsl: its entry point is not where the coded variant's functions go");
+    let row = |r: &[f64; 3]| format!("vec3<f32>({:?}, {:?}, {:?})", r[0] as f32, r[1] as f32, r[2] as f32);
+    let functions = LOG_DISPLAY_CODED_WGSL
+        .replace("ROW_OF_RED", &row(&m[0]))
+        .replace("ROW_OF_GREEN", &row(&m[1]))
+        .replace("ROW_OF_BLUE", &row(&m[2]));
+    LOG_DISPLAY_WGSL
+        .replace(TO_PICTURE, "    let made = maker_light(scene);\n    let x = vec3<f32>(dot(u.to_picture_r.xyz, made), dot(u.to_picture_g.xyz, made), dot(u.to_picture_b.xyz, made));\n")
+        .replace(MAIN, &format!("{functions}\n{MAIN}"))
 }
 const GAUSSIAN_BLUR_1D_WGSL: &str = include_str!("shaders/gaussian_blur_1d.wgsl");
 const SHARPEN_COMBINE_WGSL: &str = include_str!("shaders/sharpen_combine.wgsl");
@@ -6254,12 +6285,28 @@ impl Device {
         lut: Option<(&vr180_core::color::Cube3DLut, f32)>,
         wide: bool,
     ) {
-        let pipeline = match (stage.curve, wide) {
-            (vr180_core::SceneCurve::Log(_), false) => &self.log_display,
-            (vr180_core::SceneCurve::Log(_), true) => &self.log_display_16,
-            (vr180_core::SceneCurve::Hlg, false) => self.log_display_hlg.get_or_init(|| PerPixelPipeline::create(
+        let pipeline = match (stage.coded, stage.curve, wide) {
+            // The maker's matrix is in the kernel as constants: the one
+            // the kernel was made with is the only one it renders.
+            (Some(m), vr180_core::SceneCurve::Log(_), _) => {
+                let (made_for, pipeline) = if wide {
+                    self.log_display_coded_16.get_or_init(|| (m, PerPixelPipeline::create_16bit(
+                        &self.device, "log_display_coded_16",
+                        &log_display_coded_wgsl(&m).replace("rgba8unorm, write", "rgba16unorm, write"),
+                        crate::log_display::UNIFORM_BYTES)))
+                } else {
+                    self.log_display_coded.get_or_init(|| (m, PerPixelPipeline::create(
+                        &self.device, "log_display_coded", &log_display_coded_wgsl(&m), crate::log_display::UNIFORM_BYTES)))
+                };
+                assert_eq!(*made_for, m, "a second maker's matrix: the coded kernel holds one");
+                pipeline
+            }
+            (Some(_), vr180_core::SceneCurve::Hlg, _) => unreachable!("no Hybrid Log-Gamma clip comes with a maker's matrix"),
+            (None, vr180_core::SceneCurve::Log(_), false) => &self.log_display,
+            (None, vr180_core::SceneCurve::Log(_), true) => &self.log_display_16,
+            (None, vr180_core::SceneCurve::Hlg, false) => self.log_display_hlg.get_or_init(|| PerPixelPipeline::create(
                 &self.device, "log_display_hlg", &log_display_hlg_wgsl(), crate::log_display::UNIFORM_BYTES)),
-            (vr180_core::SceneCurve::Hlg, true) => self.log_display_hlg_16.get_or_init(|| PerPixelPipeline::create_16bit(
+            (None, vr180_core::SceneCurve::Hlg, true) => self.log_display_hlg_16.get_or_init(|| PerPixelPipeline::create_16bit(
                 &self.device, "log_display_hlg_16",
                 &log_display_hlg_wgsl().replace("rgba8unorm, write", "rgba16unorm, write"),
                 crate::log_display::UNIFORM_BYTES)),

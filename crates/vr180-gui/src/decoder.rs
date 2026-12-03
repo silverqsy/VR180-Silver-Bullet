@@ -485,7 +485,8 @@ pub struct Settings {
     /// How the clip's codes hold the scene's light, where its file says how
     /// it was recorded and the camera's maker has published that coding
     /// (`vr180_pipeline::log_display::SceneCoding`: an I-Log clip, a QooCam
-    /// clip recorded as HLG, a Blackmagic RAW clip decoded to a log gamma).
+    /// clip recorded as HLG, a Blackmagic RAW clip decoded to a log gamma,
+    /// a GoPro MAX2 clip in GP-Log).
     /// A clip rendered as HDR has its picture made in P3 by it. Only ever
     /// set on the copy a worker or an export gets, from the clip; never
     /// persisted.
@@ -1039,10 +1040,10 @@ impl Settings {
         // is written in P3, and where its source holds colours beyond
         // Rec.709 its picture is made in P3 from the start: a raw clip's
         // development ends in P3, and a clip whose camera's own coding is
-        // known (`scene_coding`: I-Log, HLG, Blackmagic's log gammas) is
-        // rendered by that curve and those primaries where its LUT would
-        // end in Rec.709 (below). Every other clip's picture is Rec.709's,
-        // HDR or not.
+        // known (`scene_coding`: I-Log, HLG, Blackmagic's log gammas, GP-Log
+        // of a GoPro MAX2) is rendered by that curve and those primaries
+        // where its LUT would end in Rec.709 (below). Every other clip's
+        // picture is Rec.709's, HDR or not.
         use vr180_pipeline::raw_color::Primaries;
         let wide = self.hdr_on() && !self.still_dng_mode;
         let mut picture = Primaries::Rec709;

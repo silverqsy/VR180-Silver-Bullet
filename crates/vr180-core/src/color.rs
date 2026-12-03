@@ -241,6 +241,25 @@ impl LogCurve {
         log_bias: 0.0075,
     };
 
+    /// GoPro GP-Log: `log(399·x + 1) / log(400)`, a logarithm of base 400
+    /// through zero, with no toe. GoPro publishes no paper on it: the curve
+    /// is the one its "GP-Log to Rec.709 Technical" LUT of the MAX2 undoes
+    /// (every node of that LUT is this curve's inverse, the Rec.709 curve
+    /// and one matrix, to 0.000002), and the base its Labs pages give for
+    /// GP-Log. No light is code 0, an 18 % grey code 0.716 and the 100 %
+    /// white code 1: there is nothing above white. The straight piece is
+    /// the curve's tangent at zero, for light under zero only (a colour a
+    /// matrix puts outside the primaries).
+    pub const GOPRO_GP_LOG: LogCurve = LogCurve {
+        lin_slope: 66.59473603871915,
+        lin_offset: 0.0,
+        lin_cut: 0.0,
+        code_cut: 0.0,
+        log_scale: 0.38431089342012037,
+        log_offset: 0.9995822173028919,
+        log_bias: 1.0 / 399.0,
+    };
+
     /// Scene-linear value to code.
     pub fn encode(&self, x: f64) -> f64 {
         if x <= self.lin_cut {
@@ -336,6 +355,24 @@ mod log_curve_tests {
         assert!((below - C.code_cut).abs() < 1e-6, "{below} vs the stated {}", C.code_cut);
         let log_slope = C.log_scale / (std::f64::consts::LN_10 * (C.lin_cut + C.log_bias));
         assert!((log_slope / C.lin_slope - 1.0).abs() < 1e-6, "{log_slope} vs {}", C.lin_slope);
+    }
+
+    /// GP-Log is a logarithm of base 400 through zero: its three numbers
+    /// here are that curve's, and the straight piece meets it at zero in
+    /// value and in slope.
+    #[test]
+    fn gp_log_is_a_base_400_logarithm() {
+        let g = LogCurve::GOPRO_GP_LOG;
+        for i in 0..=1000 {
+            let x = i as f64 / 1000.0;
+            let want = (399.0 * x + 1.0).ln() / 400f64.ln();
+            assert!((g.encode(x) - want).abs() < 1e-12, "E({x}) = {} for {want}", g.encode(x));
+            assert!((g.decode(want) - x).abs() < 1e-12, "D({want}) = {} for {x}", g.decode(want));
+        }
+        assert!((g.encode(0.18) - 0.715683).abs() < 1e-6 && g.encode(1.0) == 1.0 && g.encode(0.0).abs() < 1e-15);
+        assert!((g.encode(-1e-6) - -66.59473603871915e-6).abs() < 1e-15, "under zero: the tangent");
+        let slope = (g.encode(1e-7) - g.encode(0.0)) / 1e-7;
+        assert!((slope / g.lin_slope - 1.0).abs() < 1e-4, "{slope} against {}", g.lin_slope);
     }
 
     #[test]

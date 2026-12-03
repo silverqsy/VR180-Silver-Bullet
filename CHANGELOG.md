@@ -382,11 +382,23 @@ above 940 (a bright sky).
   of the clip's LUT as before: the built-in HLG one, the Blackmagic clip's
   own "Film to Extended Video". Under a gamma that is itself a rendering
   for a display (Video, Extended Video, the editable one a tone control
-  switches to) a Blackmagic clip keeps its Rec.709 picture. Every other
-  clip keeps the colours of its Rec.709 picture too: a GoPro GP-Log clip
-  and an Osmo 360 D-Log M clip, whose makers publish a LUT and not what
-  the codes hold. The HDR section says which of the two the loaded clip
-  is. The preview's window is shown as Display P3 while the proof is on
+  switches to) a Blackmagic clip keeps its Rec.709 picture. A GoPro MAX2
+  clip in GP-Log (the file says both) goes by GoPro's own rendering of
+  it. GoPro publishes no primaries for GP-Log; its "GP-Log to Rec.709
+  Technical" LUT turns out to be, at every node, a logarithm of base 400
+  undone, the Rec.709 curve, and one matrix on those codes. A colour that
+  rendering puts inside Rec.709 is that colour; one it puts outside (the
+  LUT itself holds values under 0 and over 1) is read as such codes are
+  read by convention, by the Rec.709 curve mirrored through zero, and
+  kept as far as P3 reaches. That reading of the values outside is this
+  app's, not a statement of GoPro's. On the daylight clips at hand a
+  GoPro picture lies inside Rec.709 nearly everywhere, and it is about
+  15 % less colourful with HDR on than off: the built-in GP-Log LUT is a
+  look that adds colour, and GoPro's technical rendering does not. Every
+  other clip keeps the colours of its Rec.709 picture: an Osmo 360
+  D-Log M clip, whose maker publishes a LUT and not what the codes hold,
+  and a GoPro clip that is not GP-Log of a MAX2. The HDR section says
+  which of the two the loaded clip is. The preview's window is shown as Display P3 while the proof is on
   screen, so the proof shows those colours on a P3 screen; the app's own
   coloured controls are a little more saturated meanwhile. A snapshot of
   the proof carries the Display P3 profile.

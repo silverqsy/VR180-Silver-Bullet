@@ -196,6 +196,12 @@ impl ClipFacts {
             vr180_pipeline::SourceKind::BlackmagicRaw => braw_eye_dims(path, probe.width, probe.height),
             _ => (0, 0),
         };
+        // A GoPro recording's settings block (camera, colour profile) is
+        // read here, on the thread that reads the rest: whoever asks later
+        // (`scene_coding`, from the window too) finds the answer kept.
+        if source_kind == vr180_pipeline::SourceKind::GoProEac {
+            let _ = vr180_pipeline::log_display::SceneCoding::gopro_file(path);
+        }
         Some(Self {
             source_kind,
             fps: probe.fps,
@@ -323,7 +329,7 @@ impl BatchItem {
         let braw = (self.source_kind == vr180_pipeline::SourceKind::BlackmagicRaw)
             .then(|| vr180_braw::BrawInfo::probe(&self.path).ok().and_then(|info| info.color))
             .flatten();
-        scene_coding(self.source_kind, self.x6.as_ref(), self.hlg, braw.as_ref().map(|info| (info, &self.settings.braw_color)))
+        scene_coding(self.source_kind, self.x6.as_ref(), self.hlg, braw.as_ref().map(|info| (info, &self.settings.braw_color)), Some(&self.path))
     }
 
     /// The settings bucket this entry belongs to (see

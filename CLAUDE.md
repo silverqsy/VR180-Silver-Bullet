@@ -7490,6 +7490,7 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
           expands `.360` as video range on every path (those shadows
           are black, anything above code 940 white). That decision, for
           both platforms together, comes before a P3 picture for GoPro.
+          (Both were done that evening: items 72 and 73.)
         - DJI publishes a curve and primaries for D-Log (its cinema
           cameras) and none for D-Log M: a LUT only, and that LUT is a
           look (next to its grey axis a matrix 0.5 to 1.2 times as far
@@ -7701,6 +7702,47 @@ URL), toolbar badge + popover UX, whole-`.app` swap + relaunch on macOS
       calls the kernel the old way (it has not compiled for a long time).
       Nobody has looked at a GoPro clip in the window since: the running
       app is the build from before.
+
+73. **HDR: a GoPro MAX2 GP-Log clip rendered in P3 (2026-12-02, Mac; on
+    `main` after 2.6.1 was prepared).** The last camera of item 70's list
+    that has anything to go by.
+    - **What there is to go by.** No primaries: GoPro publishes none for
+      GP-Log. Its "GP-Log to Rec.709 Technical" LUT of the MAX2 is, at
+      every node and to the five decimals of the file, the base-400
+      logarithm undone, the Rec.709 curve, and one matrix on those CODES
+      (item 70). So the stage (`log_display.rs`) takes such a clip's light
+      through that rendering first (`maker_light`: the Rec.709 curve, the
+      matrix, the curve undone) and from Rec.709 light to the picture's
+      primaries: `SceneCoding::coded`, `GOPRO_MAX2_TECHNICAL`,
+      `LogCurve::GOPRO_GP_LOG`. A colour the rendering puts inside Rec.709
+      is that colour exactly.
+    - **MY READING, not GoPro's statement:** a code the matrix puts under
+      0 or over 1 (the LUT file itself holds −0.69 to 1.69) is taken as a
+      colour outside Rec.709 by the curve mirrored through zero, which is
+      how xvYCC (IEC 61966-2-4) continues the Rec.709 curve. Nothing of
+      GoPro's says what those values mean.
+    - **Which clips.** `SceneCoding::gopro_file`: the settings block says
+      `MINF` = `MAX2` and `PTCL` = `LOG` (`geoc::lookup_text_setting`, two
+      megabytes of the file's tail, kept for the path once read; read on
+      the thread that reads a clip's other facts). Another camera's GP-Log
+      is not taken: the LUT is the MAX2's.
+    - **The kernel.** A third variant of `log_display.wgsl`
+      (`log_display_coded_wgsl`, spliced like HLG's, the matrix written
+      into it from the Rust constant); a second matrix in one run of the
+      app would be refused, not rendered wrongly.
+    - **Checked.** The arithmetic against eight nodes of GoPro's LUT (6
+      parts in a million); the kernel against the arithmetic (0.6 to 0.8
+      of 65535, 0.5 of 255). End to end: the flat file of item 72 with
+      ten colours, six of them outside Rec.709, through the hardware
+      10-bit export: P3 picture worst 1.4 of a 10-bit code from the
+      arithmetic (mean 0.4), the Rec.709 one 1.4, the HDR file's PQ 1.1.
+      Two real clips: near-grey pixels 1.1 of a 10-bit code from the LUT's
+      picture; nothing outside Rec.709 in either frame; the stage's
+      picture 14 and 16 % less colourful than the built-in LUT's (that
+      LUT is GoPro's creative one, not the Technical).
+    - **Not done.** Not seen in the proof or on a headset. No clip here
+      has colours outside Rec.709 to show what the reading above does to
+      them in a picture.
 
 27. **2.5.5 release (2026-11-07, Mac) — PUBLISHED: tag `v2.5.5` @ `90f11b7`
    (`gh release edit v2.5.5 --draft=false --latest`; assets = DMG + mac app

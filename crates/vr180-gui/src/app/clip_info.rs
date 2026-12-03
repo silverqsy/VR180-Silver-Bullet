@@ -13,16 +13,18 @@ pub(super) fn takes_ilog(kind: vr180_pipeline::SourceKind, x6: Option<&X6ClipInf
 /// How a clip's codes hold the scene's light, where its file says how it
 /// was recorded and the camera's maker has published that coding: an
 /// Insta360 I-Log clip, a QooCam clip whose stream is Hybrid Log-Gamma
-/// (`hlg`), and a Blackmagic RAW clip decoded to a log gamma in a gamut
+/// (`hlg`), a Blackmagic RAW clip decoded to a log gamma in a gamut
 /// whose curve and primaries are published (`braw`: what the SDK says of
-/// the clip, and the overrides chosen on top). A clip rendered as HDR has
-/// its picture made in P3 by it (`Settings::scene_coding`); any other
-/// clip's is its Rec.709 one.
+/// the clip, and the overrides chosen on top), and a GoPro MAX2 clip in
+/// GP-Log (`file`: the clip's file, whose settings block says so). A clip
+/// rendered as HDR has its picture made in P3 by it
+/// (`Settings::scene_coding`); any other clip's is its Rec.709 one.
 pub(super) fn scene_coding(
     kind: vr180_pipeline::SourceKind,
     x6: Option<&X6ClipInfo>,
     hlg: bool,
     braw: Option<(&vr180_braw::BrawColorInfo, &vr180_braw::BrawColorParams)>,
+    file: Option<&std::path::Path>,
 ) -> Option<vr180_pipeline::log_display::SceneCoding> {
     use vr180_pipeline::log_display::SceneCoding;
     use vr180_pipeline::SourceKind as K;
@@ -32,6 +34,7 @@ pub(super) fn scene_coding(
         K::BlackmagicRaw => braw.and_then(|(info, chosen)| {
             SceneCoding::blackmagic(chosen.effective_gen(info), chosen.effective_gamma(info), chosen.effective_gamut(info))
         }),
+        K::GoProEac => file.and_then(SceneCoding::gopro_file),
         _ => None,
     }
 }
@@ -173,7 +176,8 @@ impl ClipInfo {
     /// How the clip's codes hold the scene, where that is known (see
     /// [`scene_coding`]); `braw`: the Blackmagic RAW settings in effect.
     pub(super) fn scene_coding(&self, braw: &vr180_braw::BrawColorParams) -> Option<vr180_pipeline::log_display::SceneCoding> {
-        scene_coding(self.source_kind, self.x6.as_ref(), self.hlg, self.braw_color.as_deref().map(|info| (info, braw)))
+        scene_coding(self.source_kind, self.x6.as_ref(), self.hlg, self.braw_color.as_deref().map(|info| (info, braw)),
+            self.segments.first().map(|p| p.as_path()))
     }
 
     /// Stream geometry of an X6 clip under `view` (`None` for other

@@ -45,28 +45,104 @@ pub const BLACKMAGIC_WIDE_GAMUT_GEN5: [Xy; 3] =
 /// (2020), with a D65 white.
 pub const DAVINCI_WIDE_GAMUT: [Xy; 3] = [Xy { x: 0.8000, y: 0.3130 }, Xy { x: 0.1682, y: 0.9877 }, Xy { x: 0.0790, y: -0.1155 }];
 
+/// GoPro's own rendering of a MAX2 GP-Log clip for a Rec.709 display, its
+/// "GP-Log to Rec.709 Technical" LUT, is exactly this (every node of the
+/// LUT, to 0.000002): each channel's light ([`LogCurve::GOPRO_GP_LOG`]) on
+/// the Rec.709 curve, then this matrix on those CODES. The rows are in
+/// 1024ths and each sums to one: a grey stays a grey. No matrix on the light
+/// itself fits that LUT, so GP-Log has no primaries to state: what it has is
+/// this rendering.
+pub const GOPRO_MAX2_TECHNICAL: M3 = [
+    [1734.0 / 1024.0, -622.0 / 1024.0, -88.0 / 1024.0],
+    [-194.0 / 1024.0, 1558.0 / 1024.0, -340.0 / 1024.0],
+    [48.0 / 1024.0, -694.0 / 1024.0, 1670.0 / 1024.0],
+];
+
+/// The Rec.709 curve: light to code. Under zero it is the same curve
+/// mirrored, as xvYCC (IEC 61966-2-4) continues it for colours outside the
+/// primaries.
+pub fn rec709_code(x: f64) -> f64 {
+    let a = x.abs();
+    (if a < 0.018 { 4.5 * a } else { 1.099 * a.powf(0.45) - 0.099 }).copysign(x)
+}
+
+/// [`rec709_code`] undone: code to light, mirrored under zero.
+pub fn rec709_light(v: f64) -> f64 {
+    let a = v.abs();
+    (if a < 0.081 { a / 4.5 } else { ((a + 0.099) / 1.099).powf(1.0 / 0.45) }).copysign(v)
+}
+
+/// The light of a clip whose maker renders it by a matrix on Rec.709 codes
+/// ([`SceneCoding::coded`]), as Rec.709 light: the camera's light on the
+/// Rec.709 curve, through the matrix, and off the curve again. Inside
+/// Rec.709 that is the maker's rendering, to the letter. A code the matrix
+/// puts under 0 or over 1 is a colour Rec.709 cannot hold; read by the
+/// mirrored curve it is light under zero or above the peak, which primaries
+/// that hold the colour then show. (That reading of the codes outside 0 to
+/// 1 is the convention for Rec.709 codes, not a statement of GoPro's.)
+pub fn maker_light(m: &M3, scene: [f64; 3]) -> [f64; 3] {
+    apply(m, scene.map(rec709_code)).map(rec709_light)
+}
+
 /// How a clip's codes hold the scene, as the camera's maker states it: the
 /// curve, and the primaries of the light (D65 white).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SceneCoding {
     pub curve: SceneCurve,
     pub primaries: [Xy; 3],
+    /// A maker that states no primaries, but a rendering for Rec.709 that
+    /// is a matrix on the Rec.709 CODES of the light: that matrix. The
+    /// light goes through it first ([`maker_light`]) and `primaries` are
+    /// Rec.709's. `None` for a camera whose primaries are published.
+    pub coded: Option<M3>,
 }
 
 impl SceneCoding {
     /// Insta360 I-Log: the curve and the BT.2020 primaries of Insta360's
     /// "I-Log White Paper" (June 2026).
-    pub const INSTA360_ILOG: SceneCoding = SceneCoding { curve: SceneCurve::Log(LogCurve::INSTA360_ILOG), primaries: REC2020_PRIMARIES };
+    pub const INSTA360_ILOG: SceneCoding = SceneCoding { curve: SceneCurve::Log(LogCurve::INSTA360_ILOG), primaries: REC2020_PRIMARIES, coded: None };
     /// Hybrid Log-Gamma in BT.2020 primaries (ITU-R BT.2100): what a
     /// stream tagged `arib-std-b67` / `bt2020` is.
-    pub const HLG_BT2020: SceneCoding = SceneCoding { curve: SceneCurve::Hlg, primaries: REC2020_PRIMARIES };
+    pub const HLG_BT2020: SceneCoding = SceneCoding { curve: SceneCurve::Hlg, primaries: REC2020_PRIMARIES, coded: None };
     /// Blackmagic Design Film in Blackmagic Wide Gamut, both of generation
     /// 5: a Blackmagic RAW clip of that generation as it is shot.
     pub const BLACKMAGIC_FILM_GEN5: SceneCoding =
-        SceneCoding { curve: SceneCurve::Log(LogCurve::BLACKMAGIC_FILM_GEN5), primaries: BLACKMAGIC_WIDE_GAMUT_GEN5 };
+        SceneCoding { curve: SceneCurve::Log(LogCurve::BLACKMAGIC_FILM_GEN5), primaries: BLACKMAGIC_WIDE_GAMUT_GEN5, coded: None };
     /// DaVinci Intermediate in DaVinci Wide Gamut.
     pub const DAVINCI_INTERMEDIATE: SceneCoding =
-        SceneCoding { curve: SceneCurve::Log(LogCurve::DAVINCI_INTERMEDIATE), primaries: DAVINCI_WIDE_GAMUT };
+        SceneCoding { curve: SceneCurve::Log(LogCurve::DAVINCI_INTERMEDIATE), primaries: DAVINCI_WIDE_GAMUT, coded: None };
+    /// GoPro GP-Log as a MAX2 records it: the curve, and GoPro's own
+    /// rendering of it for Rec.709 ([`GOPRO_MAX2_TECHNICAL`]) in the place
+    /// of primaries, which GoPro does not publish for GP-Log.
+    pub const GOPRO_MAX2_GP_LOG: SceneCoding =
+        SceneCoding { curve: SceneCurve::Log(LogCurve::GOPRO_GP_LOG), primaries: REC709_PRIMARIES, coded: Some(GOPRO_MAX2_TECHNICAL) };
+
+    /// A GoPro recording by what its settings block says (`MINF` the
+    /// camera, `PTCL` the colour profile): GP-Log of a MAX2 is the one
+    /// case with a rendering of its maker's to go by. The Technical LUT is
+    /// that camera's, and another camera's GP-Log need not be the same.
+    pub fn gopro(camera: &str, profile: &str) -> Option<SceneCoding> {
+        (camera == "MAX2" && profile == "LOG").then_some(SceneCoding::GOPRO_MAX2_GP_LOG)
+    }
+
+    /// [`Self::gopro`] of a GoPro recording's file: its settings block is
+    /// read once for a path in a run of the app (two megabytes of the
+    /// file's tail), and the answer kept.
+    pub fn gopro_file(path: &std::path::Path) -> Option<SceneCoding> {
+        static READ: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Option<SceneCoding>>>> =
+            std::sync::OnceLock::new();
+        let read = READ.get_or_init(Default::default);
+        if let Some(known) = read.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(path) {
+            return *known;
+        }
+        let setting = |key: &[u8; 4]| vr180_core::geoc::lookup_text_setting(path, key).ok().flatten();
+        let coding = match (setting(b"MINF"), setting(b"PTCL")) {
+            (Some(camera), Some(profile)) => Self::gopro(&camera, &profile),
+            _ => None,
+        };
+        read.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(path.to_path_buf(), coding);
+        coding
+    }
 
     /// What the Blackmagic RAW SDK decodes under a gamma and a gamut of
     /// its lists, in colour science generation `gen`: `None` for a gamma
@@ -89,12 +165,12 @@ impl SceneCoding {
             "DCI-P3 D65" => P3_PRIMARIES,
             _ => return None,
         };
-        Some(SceneCoding { curve: SceneCurve::Log(curve), primaries })
+        Some(SceneCoding { curve: SceneCurve::Log(curve), primaries, coded: None })
     }
 
     /// The stage that renders such a clip in `picture`'s primaries.
     pub fn display(self, picture: Primaries) -> LogDisplay {
-        LogDisplay { curve: self.curve, camera: self.primaries, picture }
+        LogDisplay { curve: self.curve, camera: self.primaries, picture, coded: self.coded }
     }
 }
 
@@ -116,6 +192,9 @@ pub struct LogDisplay {
     pub camera: [Xy; 3],
     /// The primaries the picture is rendered in.
     pub picture: Primaries,
+    /// The maker's matrix on Rec.709 codes the light goes through first
+    /// ([`SceneCoding::coded`]).
+    pub coded: Option<M3>,
 }
 
 impl LogDisplay {
@@ -133,6 +212,10 @@ impl LogDisplay {
     /// 1). `neutral`: the rendering's neutral curve ([`neutral_table`]).
     pub fn apply(&self, neutral: &[f32], codes: [f64; 3]) -> [f64; 3] {
         let scene = codes.map(|c| self.curve.decode(c.clamp(0.0, 1.0)));
+        let scene = match &self.coded {
+            Some(m) => maker_light(m, scene),
+            None => scene,
+        };
         // Each channel of the picture as the code the curve gives its
         // light. A curve's straight toe runs on below black (a clip's
         // noise lies to both sides of it), down to code 0; a channel the
@@ -341,6 +424,97 @@ mod tests {
         assert!(in_709[1] == 0.0 && in_709[0] > in_p3[0], "{in_709:?}");
     }
 
+    /// The LUT the app renders a GoPro GP-Log clip with.
+    fn gopro_lut() -> vr180_core::color::Cube3DLut {
+        lut("gopro_gplog_recommended.cube")
+    }
+
+    /// GP-Log of a MAX2 goes by GoPro's own rendering of it: the light,
+    /// through [`maker_light`], back on the Rec.709 curve is what GoPro's
+    /// "GP-Log to Rec.709 Technical" LUT holds at its nodes (eight of
+    /// them here, as the file gives them: five decimals). A grey is what
+    /// the clip's LUT shows, as for every other clip; a colour inside
+    /// Rec.709 is the same light in both pictures; and one that GoPro's
+    /// rendering puts outside Rec.709 keeps in P3 the channel Rec.709
+    /// loses.
+    #[test]
+    fn gp_log_goes_by_gopros_own_rendering() {
+        let gp = LogCurve::GOPRO_GP_LOG;
+        let coding = SceneCoding::GOPRO_MAX2_GP_LOG;
+        assert_eq!((coding.curve, coding.primaries, coding.coded), (SceneCurve::Log(gp), REC709_PRIMARIES, Some(GOPRO_MAX2_TECHNICAL)));
+        for row in GOPRO_MAX2_TECHNICAL {
+            assert!((row.iter().sum::<f64>() - 1.0).abs() < 1e-12, "a grey stays a grey: {row:?}");
+        }
+        // Nodes of the LUT's 33-point lattice (red, green, blue index) and what the file holds there.
+        let nodes: [([u32; 3], [f64; 3]); 8] = [
+            ([32, 0, 0], [1.69336, -0.18945, 0.04688]),
+            ([0, 32, 0], [-0.60742, 1.52148, -0.67773]),
+            ([0, 0, 32], [-0.08594, -0.33203, 1.63086]),
+            ([16, 16, 16], [0.18025, 0.18025, 0.18025]),
+            ([8, 16, 24], [-0.08262, 0.11446, 0.62808]),
+            ([24, 8, 4], [0.75222, -0.03153, 0.01547]),
+            ([32, 32, 32], [1.0, 1.0, 1.0]),
+            ([4, 4, 4], [0.01257, 0.01257, 0.01257]),
+        ];
+        for (node, held) in nodes {
+            let scene = node.map(|i| gp.decode(i as f64 / 32.0));
+            let made = maker_light(&GOPRO_MAX2_TECHNICAL, scene).map(rec709_code);
+            for c in 0..3 {
+                assert!((made[c] - held[c]).abs() < 6e-6, "node {node:?}: {made:?} for {held:?}");
+            }
+        }
+        // The curve and its inverse, mirrored under zero.
+        for v in [-1.6, -0.5, -0.05, 0.0, 0.01, 0.081, 0.3, 1.0, 1.69] {
+            assert!((rec709_code(rec709_light(v)) - v).abs() < 3e-4, "{v}");
+            assert_eq!(rec709_light(-v), -rec709_light(v));
+        }
+        assert!((rec709_code(0.18) - 0.409).abs() < 1e-3 && rec709_code(1.0) == 1.0);
+
+        // The file's settings: a MAX2 in GP-Log, and nothing else.
+        assert_eq!(SceneCoding::gopro("MAX2", "LOG"), Some(coding));
+        for (camera, profile) in [("MAX2", "FLAT"), ("MAX2", "GOPRO"), ("HERO13 Black", "LOG"), ("", "")] {
+            assert_eq!(SceneCoding::gopro(camera, profile), None, "{camera} / {profile}");
+        }
+
+        // A grey: what the clip's LUT shows.
+        let lut = gopro_lut();
+        let neutral = neutral_table(Some((&lut, 1.0)));
+        let (narrow, wide) = (coding.display(Primaries::Rec709), coding.display(Primaries::P3));
+        for i in 0..=1000 {
+            let code = i as f64 / 1000.0;
+            let want = crate::tone_gpu::lut_grey(&lut, 1.0, code as f32) as f64;
+            for stage in [narrow, wide] {
+                let got = stage.apply(&neutral, [code; 3]);
+                assert!(got.iter().all(|v| (v - want).abs() < 5e-5), "code {code}: {got:?} for {want}");
+            }
+        }
+        // Without a LUT the picture is the codes of the light GoPro's rendering gives, in the picture's
+        // primaries (its largest and its smallest channel, that is: the middle one keeps its place between
+        // them). A colour inside Rec.709: in a Rec.709 picture that light's own codes, red the largest
+        // and blue the smallest here...
+        let none = neutral_table(None);
+        let inside = [0.62, 0.55, 0.50];
+        let light = maker_light(&GOPRO_MAX2_TECHNICAL, inside.map(|c| gp.decode(c)));
+        assert!(light.iter().all(|x| *x > 0.0 && *x < 1.0) && light[0] > light[1] && light[1] > light[2], "{light:?}");
+        let in_709 = narrow.apply(&none, inside);
+        for c in [0, 2] {
+            assert!((in_709[c] - gp.encode(light[c])).abs() < 1e-9, "{in_709:?}");
+        }
+        assert!(in_709[1] < in_709[0] && in_709[1] > in_709[2]);
+        // ...and in a P3 picture the same light, seen from P3's primaries.
+        let in_p3 = wide.apply(&none, inside);
+        let p3_light = apply(&wide.matrix(), light);
+        for c in [0, 2] {
+            assert!((in_p3[c] - gp.encode(p3_light[c])).abs() < 1e-9, "{in_p3:?}");
+        }
+        // A saturated green (the LUT's own green node): Rec.709 has no light to give its red and
+        // blue, which end at black; P3 holds a red.
+        let green = [0.0, 1.0, 0.0];
+        let (in_709, in_p3) = (narrow.apply(&none, green), wide.apply(&none, green));
+        assert!(in_709[0] == 0.0 && in_709[2] == 0.0 && in_709[1] == 1.0, "{in_709:?}");
+        assert!(in_p3[0] > 0.3 && in_p3[1] == 1.0, "{in_p3:?}");
+    }
+
     /// A grey comes out as the LUT renders it, whatever the picture's
     /// primaries: the neutral curve is the LUT's own.
     #[test]
@@ -435,7 +609,8 @@ mod tests {
 
     /// The stage on the GPU is the arithmetic above, for each curve it is
     /// built with (the toe and logarithm of I-Log, of Blackmagic's Film and
-    /// of DaVinci Intermediate; Hybrid Log-Gamma, which is another shader),
+    /// of DaVinci Intermediate; Hybrid Log-Gamma, which is another shader;
+    /// GP-Log through its maker's matrix, a third),
     /// with a LUT's neutral curve and without one, in both sets of
     /// primaries: greys of every 16-bit code and colours through the whole
     /// cube, within 8 parts in 65535. With the stage in a plan the LUT
@@ -457,8 +632,9 @@ mod tests {
             px.extend_from_slice(&[i as u16, (65535 - i) as u16, (i.wrapping_mul(40503) & 0xffff) as u16, 40000]);
         }
         let src = texture16(&dev, w, h, &px);
-        let (ilog_lut, hlg_lut) = (x6_lut(), hlg_lut());
+        let (ilog_lut, hlg_lut, gopro_lut) = (x6_lut(), hlg_lut(), gopro_lut());
         let (ilog, hlg, film, di) = (SceneCoding::INSTA360_ILOG, SceneCoding::HLG_BT2020, SceneCoding::BLACKMAGIC_FILM_GEN5, SceneCoding::DAVINCI_INTERMEDIATE);
+        let gp = SceneCoding::GOPRO_MAX2_GP_LOG;
         // (A Blackmagic clip's LUT is its own file's: any LUT's neutral curve does for the arithmetic.)
         const TOLERANCE: f64 = 8.0;
         let mut failed = false;
@@ -467,6 +643,7 @@ mod tests {
             ("HLG", hlg, Some(&hlg_lut), Primaries::P3), ("HLG", hlg, Some(&hlg_lut), Primaries::Rec709), ("HLG", hlg, None, Primaries::P3),
             ("Film", film, Some(&ilog_lut), Primaries::P3), ("Film", film, None, Primaries::Rec709),
             ("Intermediate", di, Some(&hlg_lut), Primaries::P3), ("Intermediate", di, None, Primaries::P3),
+            ("GP-Log", gp, Some(&gopro_lut), Primaries::P3), ("GP-Log", gp, Some(&gopro_lut), Primaries::Rec709), ("GP-Log", gp, None, Primaries::P3),
         ] {
             let with_lut = lut.is_some();
             let stage = coding.display(picture);
@@ -527,11 +704,12 @@ mod tests {
             &px,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
-        let (ilog_lut, hlg_lut) = (x6_lut(), hlg_lut());
+        let (ilog_lut, hlg_lut, gopro_lut) = (x6_lut(), hlg_lut(), gopro_lut());
         for (name, coding, lut) in [
             ("I-Log", SceneCoding::INSTA360_ILOG, Some(&ilog_lut)),
             ("HLG", SceneCoding::HLG_BT2020, Some(&hlg_lut)),
             ("Film", SceneCoding::BLACKMAGIC_FILM_GEN5, None),
+            ("GP-Log", SceneCoding::GOPRO_MAX2_GP_LOG, Some(&gopro_lut)),
         ] {
             let stage = coding.display(Primaries::P3);
             let plan = crate::gpu::ColorStackPlan { lut: lut.map(|l| (l.clone(), 1.0)), log_display: Some(stage), ..Default::default() };

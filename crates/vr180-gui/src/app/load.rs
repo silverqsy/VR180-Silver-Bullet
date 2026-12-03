@@ -769,6 +769,12 @@ impl App {
             info
         });
         if probe.hlg { tracing::info!("load: HLG (ARIB STD-B67) transfer — HDR clip"); }
+        // A GoPro recording's settings block, read on this thread (see `ClipFacts::read`).
+        if source_kind == vr180_pipeline::SourceKind::GoProEac
+            && vr180_pipeline::log_display::SceneCoding::gopro_file(&path).is_some()
+        {
+            tracing::info!("load: GoPro MAX2 GP-Log");
+        }
         // Blackmagic RAW: the clip's own display LUT ("Gen 5 Film to
         // Extended Video"), written out by the helper for the LUT stage.
         let braw_lut = if source_kind == vr180_pipeline::SourceKind::BlackmagicRaw {
